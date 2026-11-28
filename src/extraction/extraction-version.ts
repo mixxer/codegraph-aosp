@@ -21,5 +21,5 @@
  * turns the re-index hint into noise — keep it honest (see CLAUDE.md, "Honesty
  * in the product is load-bearing").
  */
-// Fork extraction-30 indexes predate Kotlin delegation and Pascal helper coverage.
-export const EXTRACTION_VERSION = 31;
+// Fork extraction-31 indexes omit sources over the former 1 MiB ceiling.
+export const EXTRACTION_VERSION = 32;
