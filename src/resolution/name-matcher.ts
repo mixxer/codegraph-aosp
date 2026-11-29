@@ -16452,6 +16452,7 @@ function callableNodes(nodes: Node[]): Node[] {
   return kept;
 }
 
+/** Filtered lower-name results; the resolver discards their weak keys on cache clear. */
 const SUPERTYPE_NODES = new WeakMap<Node[], Node[]>();
 
 function supertypeNodes(nodes: Node[]): Node[] {
