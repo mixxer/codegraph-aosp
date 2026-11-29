@@ -307,9 +307,9 @@ import { Elysia } from 'elysia'
 import legacy from './legacy'
 import { users } from './users'
 function health() { return 'ok' }
-const app = express()
-app.get('/health', health)
-app.use('/legacy', legacy)
+const expressServer = express()
+expressServer.get('/health', health)
+expressServer.use('/legacy', legacy)
 new Elysia({ prefix: '/admin' })
   .group('/v1', (app) => app.get('/status', health))
   .use(users)
