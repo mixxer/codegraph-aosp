@@ -33,7 +33,7 @@ import {
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { logWarn } from './errors';
-import { QueryBuilder, type DeprioritizedPathMatcher } from './db/queries';
+import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
 import {
   isInitialized,
@@ -60,6 +60,7 @@ import { loadDeprioritizePatterns } from './project-config';
 import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
+import { withoutObjectDataMembers } from './resolution/object-members';
 
 // Re-export types for consumers
 export * from './types';
@@ -1305,7 +1306,7 @@ export class CodeGraph {
         // = fns.join` links to the `join` this sync adds.
         if (!refreshSynthesis && result.definitionDelta && result.changedFilePaths) {
           const delta = new Set(result.definitionDelta);
-          const defined = this.queries.getNodesByFiles(result.changedFilePaths).filter((n) => delta.has(n.name));
+          const defined = withoutObjectDataMembers(this.queries.getNodesByFiles(result.changedFilePaths)).filter((n) => delta.has(n.name));
           if (defined.some(isJsxChildCandidate) || aliasMayName(this.queries, defined)) {
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
@@ -1582,7 +1583,7 @@ export class CodeGraph {
             const seeds = new Map<string, Language>(added.map((file) => [file.path, file.language]));
             const modified = result.changedFilePaths.filter((filePath) => !seeds.has(filePath));
             if (delta.size > 0 && modified.length > 0) {
-              for (const node of this.queries.getNodesByFiles(modified)) {
+              for (const node of withoutObjectDataMembers(this.queries.getNodesByFiles(modified))) {
                 if (delta.has(node.name)) seeds.set(node.filePath, node.language);
               }
             }
@@ -2801,6 +2802,15 @@ export class CodeGraph {
    */
   searchNodes(query: string, options?: SearchOptions): SearchResult[] {
     return this.queries.searchNodes(query, options);
+  }
+
+  /**
+   * The members of object literals that are listed by name and hold `term`'s
+   * words, each as a `field` node (#3408; QueryBuilder.findObjectMembers).
+   * `budget` bounds how much list is read across the calls it is handed to.
+   */
+  findObjectMembers(term: string, options?: { limit?: number; budget?: ObjectMemberScanBudget }): SearchResult[] {
+    return this.queries.findObjectMembers(term, options);
   }
 
   /** Lexical evidence for an empty explore result; does not alter retrieval. */

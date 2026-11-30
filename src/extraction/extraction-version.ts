@@ -21,5 +21,5 @@
  * turns the re-index hint into noise — keep it honest (see CLAUDE.md, "Honesty
  * in the product is load-bearing").
  */
-// Fork extraction-32 indexes predate the Express, JSX and Objective-C++ extraction updates.
-export const EXTRACTION_VERSION = 33;
+// Fork extraction-33 indexes predate JS/TS object-field extraction.
+export const EXTRACTION_VERSION = 34;

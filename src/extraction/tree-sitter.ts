@@ -16,7 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
-import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf } from './tree-sitter-helpers';
+import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
@@ -47,6 +47,7 @@ import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './pa
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
+import { indexedMemberName } from '../search/object-member-names';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -500,6 +501,65 @@ const TS_JS_CHAIN_RECEIVER_TYPES = new Set(['member_expression', 'subscript_expr
  */
 const OBJECT_MEMBER_FUNCTION_TYPES: ReadonlySet<string> = new Set(['arrow_function', 'function_expression', 'generator_function']);
 const STATIC_OBJECT_KEY_TYPES: ReadonlySet<string> = new Set(['property_identifier', 'string', 'number']);
+/**
+ * A named object literal's data members (#3408):
+ *
+ *     const SETTINGS = {
+ *       /** How long a session may sit idle. *\/
+ *       idleMinutes: 30,
+ *       flags: { /** Show the new billing page. *\/ billing: false },
+ *     };
+ *
+ * The owner's signature keeps the first 100 characters of its initializer, and
+ * that was the only text of the literal search could reach. A comment written
+ * above a member further down was in no node at all, so neither it nor the
+ * member it describes could be found.
+ *
+ * A data member with a comment of its own is a `field` node under its owner
+ * (`SETTINGS::idleMinutes`), with the comment as its docstring. A member that
+ * holds a nested literal gets one too when something under it does, so that a
+ * nested member keeps its whole path (`SETTINGS::flags::billing`).
+ *
+ * A node only for members with a comment. Giving every member of a long
+ * literal a node was measured: a project of a thousand files of plain settings
+ * grew to seventeen times its index and took three times as long to build.
+ *
+ * Every member is listed by name on the owner instead (`objectMembers`:
+ * search/object-member-names.ts), when the literal is longer than the owner's
+ * signature shows, and a search by name reads that list. Thirty bytes a member
+ * where a node is a thousand, so a member without a comment is found by its
+ * name too, and any member by a word of its name.
+ *
+ * A key has to read as a name (`timeoutMs`, `'timeout_ms'`; not `'en-US'` or
+ * `42`), and an array's rows are not followed. Function members are the
+ * owner's `function` nodes already (#2300). The resolver is never shown these
+ * nodes (resolution/object-members.ts), and a listed member is no node at all.
+ * Mirrored in the kernel (tsjs/extractors.rs extract_object_data_members).
+ */
+const OBJECT_LITERAL_WRAPPER_TYPES: ReadonlySet<string> = new Set(['as_expression', 'satisfies_expression', 'parenthesized_expression']);
+/** Nesting followed, as a bound on the recursion: no literal a person wrote is this deep. */
+const OBJECT_DATA_MEMBER_MAX_DEPTH = 32;
+const OBJECT_DATA_MEMBER_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** As much of a data member's value as its signature shows. */
+const OBJECT_DATA_MEMBER_VALUE_CHARS = 60;
+/** The words a value can be that no function and no object literal begins with (plainLeafMemberName). */
+const PLAIN_LEAF_WORDS = ['true', 'false', 'null'] as const;
+/** A space, a tab or a line break: what stands between a key, its colon and its value. Anything rarer is left to the tree. */
+function isPlainSpace(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13;
+}
+/**
+ * The members being listed for one owner: `line` is the last listed member's.
+ * `newline` is the first line break at or after `newlineFrom` (-1 for none),
+ * which is kept between members.
+ */
+interface ObjectMemberList {
+  names: string[];
+  lines: string[];
+  line: number;
+  newline: number;
+  newlineFrom: number;
+}
 /**
  * Path roots that are the global object: `window.App = {…}` defines the global
  * `App`. (`self` is the global only in a worker; in page code it is far more
@@ -999,6 +1059,10 @@ export class TreeSitterExtractor {
   private exportedMemberFn: number | null = null;
   // Memoized ownsObjectLiterals verdict (per-extractor = per-file).
   private ownsObjects: boolean | null = null;
+  // The members a file lists for the values no declaration holds (extractModuleValueMembers).
+  private fileMemberList: ObjectMemberList | null = null;
+  // Where a comment could begin in the source, in order: commentMarks().
+  private commentMarkOffsets: Int32Array | null = null;
   // Source already went through the extractor's preParse at the kernel route
   // point (this instance is the wasm fallback for a kernel-deferred file) —
   // don't blank it a second time.
@@ -1161,6 +1225,9 @@ export class TreeSitterExtractor {
       // nodes and import refs are complete and the file node is still pushed.
       this.flushFnRefCandidates();
       this.flushValueRefs();
+      if (this.fileMemberList && this.fileMemberList.names.length > 0) {
+        fileNode.objectMembers = { names: this.fileMemberList.names.join(' '), lines: this.fileMemberList.lines.join(' ') };
+      }
       this.flushPascalReads();
 
       if (packageNodeId) this.nodeStack.pop();
@@ -3366,6 +3433,12 @@ export class TreeSitterExtractor {
       // type annotation (#381). The generic walker handles TS-style
       // `type_annotation` children; the C# branch walks the `type` field.
       this.extractTypeAnnotations(node, propNode.id);
+      // A class property that holds an object literal (`static defaults = {…}`)
+      // has its members as a declaration's are (#3408). Its signature is its
+      // type and shows nothing of the literal, so every member is listed.
+      if (node.type === 'public_field_definition' || node.type === 'field_definition') {
+        this.extractObjectDataMembers(getChildByField(node, 'value'), propNode, 0);
+      }
     }
     return propNode;
   }
@@ -3592,6 +3665,320 @@ export class TreeSitterExtractor {
     return { fn: value, name: this.objectKeyName(key) };
   }
 
+  /** The object literal `value` is, through `as const`, `satisfies T` and parentheses; else null. */
+  private objectLiteralOf(value: SyntaxNode | null): SyntaxNode | null {
+    let node = value;
+    while (node && OBJECT_LITERAL_WRAPPER_TYPES.has(node.type)) {
+      node = node.namedChildren.find((child) => child !== null && child.type !== 'comment') ?? null;
+    }
+    return node && (node.type === 'object' || node.type === 'object_expression') ? node : null;
+  }
+
+  /**
+   * Every offset in the source where a comment could begin: each `//` and
+   * `/*`, in order. Read once for the file, in one pass, the first time a
+   * literal asks.
+   *
+   * A stretch of source with none of these holds no comment, so a literal of
+   * plain values is told from one somebody documented by a search of this
+   * list, without visiting a member. More than the comments (`'a//b'` in a
+   * string is one), never fewer: a comment node begins with one of the two.
+   * The `//` of `https://` is left out, as no comment that documents a member
+   * follows a `:` directly (one there is inside the member, between its key
+   * and its value), and a table of URLs is the commonest literal with a `//`.
+   */
+  private commentMarks(): Int32Array {
+    if (this.commentMarkOffsets) return this.commentMarkOffsets;
+    const source = this.source;
+    const marks: number[] = [];
+    for (let at = source.indexOf('/'); at !== -1; at = source.indexOf('/', at + 1)) {
+      const next = source.charCodeAt(at + 1);
+      if (next === 42 /* * */) {
+        marks.push(at);
+        at++;
+      } else if (next === 47 /* / */) {
+        if (at === 0 || source.charCodeAt(at - 1) !== 58 /* : */) marks.push(at);
+        at++;
+      }
+    }
+    this.commentMarkOffsets = Int32Array.from(marks);
+    return this.commentMarkOffsets;
+  }
+
+  /** Whether a comment could begin in `[start, end)` of the source. */
+  private mayHoldComment(start: number, end: number): boolean {
+    const marks = this.commentMarks();
+    let low = 0;
+    let high = marks.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (marks[mid]! < start) low = mid + 1;
+      else high = mid;
+    }
+    return low < marks.length && marks[low]! < end;
+  }
+
+  /**
+   * The data members of the literal a module-scope owner is initialized with
+   * (#3408; see OBJECT_DATA_MEMBER_MAX_DEPTH for which). A documented member
+   * gets a `field` node. All of them are listed on the owner by name
+   * (`objectMembers`, see ObjectMemberNames), so one without a node is found
+   * without costing one, and any of them by a word of its name. Nodes and
+   * names only: the calls and references written in a member's value are
+   * extracted where they always were.
+   *
+   * A literal the owner's signature shows whole lists nothing, and one no
+   * comment is written in gets no nodes. With neither, which is most literals,
+   * no member is visited.
+   *
+   * The owner is the declaration the value initializes, or the file for a
+   * value no declaration holds (extractModuleValueMembers).
+   */
+  private extractObjectDataMembers(value: SyntaxNode | null, owner: Node, shown = INIT_SIGNATURE_CHARS): void {
+    if (!value || !this.ownsObjectLiterals()) return;
+    const literals = this.memberLiteralsOf(value);
+    if (literals.length === 0) return;
+    // `shown` is how much of the value the owner's signature shows: a hundred
+    // characters for a declaration, none for the file.
+    const listed = value.endIndex - value.startIndex > shown;
+    const ofFile = owner.kind === 'file';
+    const newList = (): ObjectMemberList => ({ names: [], lines: [], line: 0, newline: -1, newlineFrom: Infinity });
+    // A file keeps one list for everything it holds with no declaration of its own.
+    const list = !listed ? null : ofFile ? (this.fileMemberList ??= newList()) : newList();
+    const enclosing = this.nodeStack;
+    if (!ofFile) this.nodeStack = [...enclosing, owner.id];
+    for (const literal of literals) {
+      if (!list && !this.mayHoldComment(literal.startIndex, literal.endIndex)) continue;
+      this.walkObjectDataMembers(literal, 1, [], list);
+    }
+    this.nodeStack = enclosing;
+    if (list && !ofFile && list.names.length > 0) {
+      owner.objectMembers = { names: list.names.join(' '), lines: list.lines.join(' ') };
+    }
+  }
+
+  /**
+   * The object literals whose members a value gives its owner: the value
+   * itself, through `as const`, `satisfies` and parentheses, or the literals
+   * handed directly to the call or the `new` it is (`defineConfig({…})`,
+   * `defineStore('cart', {…})`, `new Vuex.Store({…})`). A configuration is
+   * as often written the second way as the first.
+   */
+  private memberLiteralsOf(value: SyntaxNode): SyntaxNode[] {
+    let node: SyntaxNode | null = value;
+    while (node && OBJECT_LITERAL_WRAPPER_TYPES.has(node.type)) {
+      node = node.namedChildren.find((child) => child !== null && child.type !== 'comment') ?? null;
+    }
+    if (!node) return [];
+    if (node.type === 'object' || node.type === 'object_expression') return [node];
+    if (node.type !== 'call_expression' && node.type !== 'new_expression') return [];
+    const literals: SyntaxNode[] = [];
+    for (const argument of getChildByField(node, 'arguments')?.namedChildren ?? []) {
+      const literal = argument ? this.objectLiteralOf(argument) : null;
+      if (literal) literals.push(literal);
+    }
+    return literals;
+  }
+
+  /**
+   * The members of what a module exports or assigns with no declaration to
+   * hold them: `export default {…}`, `export default defineConfig({…})`,
+   * `module.exports = {…}`, `window.APP_CONFIG = {…}`. They are listed on the
+   * file, and a documented one is a `field` node at file scope. Not in a
+   * single-file component, whose default export is the component: every one
+   * of them has a `name`, a `props` and a `data`.
+   */
+  private extractModuleValueMembers(value: SyntaxNode | null): void {
+    if (!value || SFC_SCRIPT_HOST_FILE.test(this.filePath)) return;
+    const file = this.nodesById.get(`file:${this.filePath}`);
+    if (file) this.extractObjectDataMembers(value, file, 0);
+  }
+
+  /** Whether an assignment's target is a name or a path of names (`config`, `module.exports`, `window.App.config`), not `this.x` or `a[k]`. */
+  private assignsToNames(left: SyntaxNode | null): boolean {
+    if (!left || (left.type !== 'identifier' && left.type !== 'member_expression')) return false;
+    const text = getNodeText(left, this.source);
+    return /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(text) && !text.startsWith('this.');
+  }
+
+  /**
+   * `holders` are the members between the owner and `obj` that have no node
+   * yet, outermost first: each holds the literal the next is written in. The
+   * first documented member found under them gives them their nodes, in that
+   * order, and puts them on the stack; a branch with nothing documented in it
+   * leaves no node behind.
+   *
+   * `list` takes the name of every member, in source order, with `{` and `}`
+   * around the members of a nested literal and `#` before one that has a
+   * node; null when the owner lists none.
+   */
+  private walkObjectDataMembers(
+    obj: SyntaxNode,
+    depth: number,
+    holders: Array<{ member: SyntaxNode; name: string; made: boolean }>,
+    list: ObjectMemberList | null,
+  ): void {
+    // Whether the named child before this one is a comment: what
+    // `previousNamedSibling` would say, kept from the pass itself.
+    let underComment = false;
+    for (const member of obj.namedChildren) {
+      if (!member) continue;
+      const commented = underComment;
+      const type = member.type;
+      underComment = type === 'comment';
+      if (type !== 'pair') continue;
+      // Neither a comment above it nor room for one inside it: a plain value,
+      // or a literal of them. Nothing here can have a node.
+      const end = member.endIndex;
+      const plain = !commented && !this.mayHoldComment(member.startIndex, end);
+      if (plain) {
+        if (!list) continue;
+        // Most members of a listed literal are a name and a number or a
+        // string, and are listed from the source without another question
+        // of the parser.
+        const name = this.plainLeafMemberName(member.startIndex, end);
+        if (name !== null) {
+          this.listObjectMember(list, name, member, end);
+          continue;
+        }
+      }
+      if (this.ownedMemberFunction(member)) continue;
+      const key = getChildByField(member, 'key');
+      if (!key || (key.type !== 'property_identifier' && key.type !== 'string')) continue;
+      const name = this.objectKeyName(key);
+      if (!OBJECT_DATA_MEMBER_NAME.test(name)) continue;
+      const value = getChildByField(member, 'value');
+      const nested = depth < OBJECT_DATA_MEMBER_MAX_DEPTH ? this.objectLiteralOf(value) : null;
+      // The comment above the member. One written after the member before it,
+      // on that member's line (`retries: 3, // per request`), is not this one's.
+      const docstring = commented ? getPrecedingDocstring(member, this.source, [], true) : undefined;
+      let node: Node | null = null;
+      if (docstring) {
+        for (const holder of holders) {
+          if (holder.made) continue;
+          const made = this.createNode('field', holder.name, holder.member, {}, false);
+          if (made) this.nodeStack.push(made.id);
+          holder.made = made !== null;
+        }
+        // The start of the value, cut from the source where it stands: a member
+        // can hold a megabyte of rows, and only what is shown is copied. A cut
+        // never splits a surrogate pair (the kernel's slice_utf16).
+        const length = nested || !value ? 0 : value.endIndex - value.startIndex;
+        let shown = Math.min(length, OBJECT_DATA_MEMBER_VALUE_CHARS);
+        if (shown < length && shown > 0) {
+          const last = this.source.charCodeAt(value!.startIndex + shown - 1);
+          if (last >= 0xd800 && last <= 0xdbff) shown--;
+        }
+        node = this.createNode('field', name, member, {
+          docstring,
+          signature: length > 0
+            ? `= ${this.source.substring(value!.startIndex, value!.startIndex + shown)}${length > shown ? '...' : ''}`
+            : undefined,
+        }, false);
+      }
+      // Listed before what it holds, and marked below if it has a node or
+      // is given one by a documented member found under it.
+      const at = list ? list.names.length : 0;
+      if (list) this.listObjectMember(list, name, member, end);
+      const holder = node ? null : { member, name, made: false };
+      if (nested && (list || this.mayHoldComment(nested.startIndex, nested.endIndex))) {
+        const inner = list ? list.names.push('{') : 0;
+        if (node) {
+          this.nodeStack.push(node.id);
+          this.walkObjectDataMembers(nested, depth + 1, [], list);
+          this.nodeStack.pop();
+        } else {
+          holders.push(holder!);
+          this.walkObjectDataMembers(nested, depth + 1, holders, list);
+          holders.pop();
+          if (holder!.made) this.nodeStack.pop();
+        }
+        if (list) {
+          if (list.names.length === inner) list.names.pop();
+          else list.names.push('}');
+        }
+      }
+      if (list && (node || holder?.made)) list.names[at] = `#${list.names[at]}`;
+    }
+  }
+
+  /**
+   * The name of the member written in `[start, end)` of the source, when its
+   * text alone says it is a data member that holds no literal: a key that
+   * reads as a name, a colon, and a value that begins as no function and no
+   * object literal can (a digit, a quote, `[`, a sign, `true`, `false`,
+   * `null`). Null for every other member, which the tree is asked about. The
+   * member has no comment above it or in it.
+   *
+   * What this says of a member is what walkObjectDataMembers finds by asking:
+   * a function begins with a name, `(` or `<`, an object literal with `{` or
+   * `(`, and both are left to it.
+   */
+  private plainLeafMemberName(start: number, end: number): string | null {
+    const source = this.source;
+    let at = start;
+    const first = source.charCodeAt(at);
+    let name: string;
+    if (first === 39 /* ' */ || first === 34 /* " */) {
+      const close = source.indexOf(first === 39 ? "'" : '"', at + 1);
+      if (close === -1 || close >= end) return null;
+      name = source.substring(at + 1, close);
+      at = close + 1;
+    } else {
+      let to = at;
+      for (let c = first; (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36; c = source.charCodeAt(to)) to++;
+      if (to === at) return null;
+      name = source.substring(at, to);
+      at = to;
+    }
+    if (!OBJECT_DATA_MEMBER_NAME.test(name)) return null;
+    while (at < end && isPlainSpace(source.charCodeAt(at))) at++;
+    if (source.charCodeAt(at) !== 58 /* : */) return null;
+    at++;
+    while (at < end && isPlainSpace(source.charCodeAt(at))) at++;
+    if (at >= end) return null;
+    const c = source.charCodeAt(at);
+    if ((c >= 48 && c <= 57) || c === 39 || c === 34 || c === 96 /* ` */ || c === 91 /* [ */ || c === 45 /* - */ || c === 43 /* + */) {
+      return name;
+    }
+    for (const word of PLAIN_LEAF_WORDS) {
+      if (source.startsWith(word, at)) {
+        const after = source.charCodeAt(at + word.length);
+        // The whole word: `nullable` and `true$` are names, and a name can begin a function.
+        if (at + word.length >= end || !((after >= 97 && after <= 122) || (after >= 65 && after <= 90) || (after >= 48 && after <= 57) || after === 95 || after === 36 || after === 92 || after >= 128)) return name;
+      }
+    }
+    return null;
+  }
+
+  /** Add `member`, which ends at `end`, to its owner's list: its name as the index reads it, and where it is. */
+  private listObjectMember(list: ObjectMemberList, name: string, member: SyntaxNode, end: number): void {
+    list.names.push(indexedMemberName(name));
+    const line = member.startPosition.row + 1;
+    // The lines the member runs past its first, counted in the source: nearly
+    // every member has none. The next line break is looked for once it is
+    // passed and not for each member: a literal written on one line has none
+    // to find, and looking from each of its members reads to the end of the
+    // file every time.
+    // What is kept answers for a member that starts between where it was
+    // looked for and where it was found: the next member, and not one inside
+    // a member already counted, which starts before.
+    const start = member.startIndex;
+    if (start < list.newlineFrom || (list.newline !== -1 && list.newline < start)) {
+      list.newline = this.source.indexOf('\n', start);
+      list.newlineFrom = start;
+    }
+    let more = 0;
+    while (list.newline !== -1 && list.newline < end) {
+      more++;
+      list.newlineFrom = list.newline + 1;
+      list.newline = this.source.indexOf('\n', list.newlineFrom);
+    }
+    const delta = (line - list.line).toString(36);
+    list.lines.push(more > 0 ? `${delta}+${more.toString(36)}` : delta);
+    list.line = line;
+  }
+
   /** `value` when it is an object literal that owns at least one function member, else null. */
   private ownedObjectValue(value: SyntaxNode | null): SyntaxNode | null {
     if (!value || (value.type !== 'object' && value.type !== 'object_expression') || !this.ownsObjectLiterals()) return null;
@@ -3646,15 +4033,16 @@ export class TreeSitterExtractor {
     if (!obj) return false;
     const declaration = declarator.parent;
     const isConst = declaration ? (this.extractor?.isConst?.(declaration) ?? false) : false;
-    const initValue = getNodeText(obj, this.source).slice(0, 100);
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
     // A local: never the target of another scope's value read.
     const owner = this.createNode(isConst ? 'constant' : 'variable', getNodeText(nameNode, this.source), declarator, {
       docstring: this.docstringFor(declarator),
-      signature: `= ${initValue}${initValue.length >= 100 ? '...' : ''}`,
+      signature: initSignature,
       isExported: false,
     }, false);
     if (!owner) return false;
     this.extractVariableTypeAnnotation(declarator, owner.id);
+    this.extractObjectDataMembers(obj, owner);
     this.extractOwnedObjectMembers(obj, owner.id, false, false);
     return true;
   }
@@ -3676,29 +4064,36 @@ export class TreeSitterExtractor {
    * assignment.
    */
   private extractAssignedObjectOwner(node: SyntaxNode, moduleLevel: boolean): boolean {
-    const obj = this.ownedObjectValue(getChildByField(node, 'right'));
-    if (!obj) return false;
-    const path = this.objectOwnerPath(getChildByField(node, 'left'));
+    const right = getChildByField(node, 'right');
+    const obj = this.ownedObjectValue(right);
+    const path = obj ? this.objectOwnerPath(getChildByField(node, 'left')) : null;
     // A plain name assigned at module level is a global (`dw_page = {…}`); in
     // a function it is a local being reassigned (`e = {…}` in a bundle's IIFE).
-    if (!path || (path.length === 1 && !moduleLevel)) return false;
+    if (!obj || !path || (path.length === 1 && !moduleLevel)) {
+      // An object that owns no function gets no node here. Assigned to a name
+      // at module level it is a module's settings all the same
+      // (`module.exports = {…}`): its members are the file's (#3408).
+      if (moduleLevel && this.assignsToNames(getChildByField(node, 'left'))) this.extractModuleValueMembers(right);
+      return false;
+    }
     const qualifiedName = path.length > 1 ? path.join('.') : undefined;
     const global = path.length > 1 && HOST_GLOBAL_ROOTS.has(path[0]!);
     const saved = this.nodeStack;
     if (global) this.nodeStack = saved.slice(0, 1);
-    const initValue = getNodeText(obj, this.source).slice(0, 100);
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
     const statement = node.parent?.type === 'expression_statement' ? node.parent : node;
     // `App.utils` is read as `App.utils`, never as a bare `utils`: only a name
     // the code reads by that name is a value-read target.
     const owner = this.createNode('variable', path[path.length - 1]!, node, {
       docstring: this.docstringFor(statement),
-      signature: `= ${initValue}${initValue.length >= 100 ? '...' : ''}`,
+      signature: initSignature,
       isExported: false,
       ...(qualifiedName !== undefined ? { qualifiedName } : {}),
     }, path.length === 1 || global);
     this.nodeStack = saved;
     if (!owner) return false;
     if (qualifiedName !== undefined) this.objectPathOwners.set(owner.id, qualifiedName);
+    this.extractObjectDataMembers(obj, owner);
     this.extractOwnedObjectMembers(obj, owner.id, false, global, qualifiedName === 'module.exports');
     return true;
   }
@@ -3726,17 +4121,27 @@ export class TreeSitterExtractor {
    */
   private extractDefaultExportObject(statement: SyntaxNode): boolean {
     const value = getChildByField(statement, 'value');
-    if (value?.type !== 'object' && value?.type !== 'object_expression') return false;
+    if (value?.type !== 'object' && value?.type !== 'object_expression') {
+      // `export default defineConfig({…})`, `export default {…} satisfies Config`:
+      // no node of its own, and its members are the file's (#3408).
+      this.extractModuleValueMembers(value);
+      return false;
+    }
     if (this.looksLikeVueStoreFile() && this.extractStoreCollectionMethods(value)) return true;
     const obj = SFC_SCRIPT_HOST_FILE.test(this.filePath) ? null : this.ownedObjectValue(value);
-    if (!obj) return this.looksLikeVueStoreFile();
-    const initValue = getNodeText(obj, this.source).slice(0, 100);
+    if (!obj) {
+      // An object of values, as a file of settings or of messages exports.
+      this.extractModuleValueMembers(value);
+      return this.looksLikeVueStoreFile();
+    }
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
     const owner = this.createNode('constant', 'default', statement, {
       docstring: this.docstringFor(statement),
-      signature: `= ${initValue}${initValue.length >= 100 ? '...' : ''}`,
+      signature: initSignature,
       isExported: true,
     });
     if (!owner) return this.looksLikeVueStoreFile();
+    this.extractObjectDataMembers(obj, owner);
     this.extractOwnedObjectMembers(obj, owner.id, true, false);
     return true;
   }
@@ -3968,7 +4373,7 @@ export class TreeSitterExtractor {
         // the generated hook still bridges to it, and walk the call so its handler
         // factory (and any inline transform) is captured as an outgoing edge.
         const epNode = this.createNode('function', this.objectKeyName(key), value, {
-          signature: getNodeText(value, this.source).slice(0, 80),
+          signature: sliceUnits(getNodeText(value, this.source), 80),
         });
         if (epNode) {
           this.nodeStack.push(epNode.id);
@@ -4235,8 +4640,7 @@ export class TreeSitterExtractor {
             }
 
             // Capture first 100 chars of initializer for context (stored in signature for searchability)
-            const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-            const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+            const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
 
             // React HOC-wrapped components (`forwardRef`/`memo`/`styled`) — see
             // reactComponentHoc. The initializer is a call / tagged-template (not
@@ -4268,6 +4672,9 @@ export class TreeSitterExtractor {
             // Extract type annotation references (e.g., const x: ITextModel = ...)
             if (varNode) {
               this.extractVariableTypeAnnotation(child, varNode.id);
+              // The literal's data members: a node for each documented one,
+              // and the names of the rest (#3408).
+              this.extractObjectDataMembers(valueNode ?? null, varNode);
             }
 
             // A named object literal owns its function members, exported or
@@ -4395,8 +4802,7 @@ export class TreeSitterExtractor {
         const name = getNodeText(left, this.source);
         // Skip if name starts with lowercase and looks like a function call result
         // Python constants are usually UPPER_CASE
-        const initValue = right ? getNodeText(right, this.source).slice(0, 100) : undefined;
-        const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+        const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
 
         assigned = this.createNode(kind, name, node, {
           docstring,
@@ -4431,8 +4837,7 @@ export class TreeSitterExtractor {
         if (nameNode && nameNode.type === 'identifier') {
           const name = getNodeText(nameNode, this.source);
           const valueNode = spec.namedChildCount > 1 ? spec.namedChild(spec.namedChildCount - 1) : null;
-          const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-          const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
 
           // A member of a `const ( … )` or `var ( … )` group has its own doc
           // comment beside it in the parentheses; one without keeps the group's.
@@ -4477,8 +4882,7 @@ export class TreeSitterExtractor {
 
           for (const id of identifiers) {
             const name = getNodeText(id, this.source);
-            const initValue = right ? getNodeText(right, this.source).slice(0, 100) : undefined;
-            const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+            const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
 
             this.createNode('variable', name, node, {
               docstring,
@@ -4514,8 +4918,7 @@ export class TreeSitterExtractor {
         // variable node. Function-valued members were handled above.
         if (target.receiver || node.type === 'assignment_statement') return;
 
-        const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-        const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+        const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
         this.createNode(kind, target.name, nameNode, { docstring, signature: initSignature, isExported });
       });
     } else if (this.language === 'c' || this.language === 'objc') {
@@ -4559,10 +4962,7 @@ export class TreeSitterExtractor {
           if (!name) continue;
           const valueNode =
             child.type === 'init_declarator' ? getChildByField(child, 'value') : null;
-          const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-          const initSignature = initValue
-            ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}`
-            : undefined;
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
           this.createNode(kind, name, child, { docstring, signature: initSignature, isExported });
         }
       }
@@ -4996,7 +5396,7 @@ export class TreeSitterExtractor {
             .replace(/^['"`]/, '')
             .replace(/['"`]$/, '');
           if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) continue;
-          const signature = getNodeText(entry, this.source).replace(/\s+/g, ' ').trim().slice(0, 120);
+          const signature = sliceUnits(getNodeText(entry, this.source).replace(/\s+/g, ' ').trim(), 120);
           this.createNode('method', name, entry, {
             signature,
             qualifiedName: `${typeAliasNode.name}::${name}`,

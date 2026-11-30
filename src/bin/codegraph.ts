@@ -1654,6 +1654,8 @@ program
         // long-standing bare-array contract of `query --json` (#1639).
         limit: limit + 1,
         kinds: options.kind ? [options.kind as any] : undefined,
+        // As `codegraph_search` does: the fields object literals list by name (#3408).
+        listedMembers: true,
       });
 
       // Mirror the MCP search down-rank so the CLI also surfaces the
@@ -1809,12 +1811,13 @@ program
 /**
  * codegraph prompt-hook  (hidden)
  *
- * A Claude Code `UserPromptSubmit` hook entry point. Reads `{prompt, cwd}` JSON
- * on stdin; for a structural/flow/impact prompt it runs `codegraph_explore` on
- * the indexed project and prints the result to stdout, which Claude injects into
- * the agent's context — so the agent's reflex grep/read has nothing left to find
- * and reliably uses CodeGraph (the adoption problem). Installed by the installer
- * into Claude's settings.json (opt-in, default-yes).
+ * A `UserPromptSubmit` hook entry point, for Claude Code and for Codex CLI
+ * (#3335): both pipe `{prompt, cwd, …}` JSON to the hook and add what it prints
+ * to the agent's context. For a structural/flow/impact prompt it runs
+ * `codegraph_explore` on the indexed project and prints the result to stdout —
+ * so the agent's reflex grep/read has nothing left to find and reliably uses
+ * CodeGraph (the adoption problem). Installed by the installer into Claude's
+ * settings.json or Codex's hooks.json (opt-in, default-yes).
  *
  * LOAD-BEARING: this must NEVER break the user's prompt. Every failure path —
  * kill-switch, non-structural prompt, no index, engine error — exits 0 with no
@@ -1822,7 +1825,7 @@ program
  */
 program
   .command('prompt-hook', { hidden: true })
-  .description('Claude UserPromptSubmit hook: inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
+  .description('UserPromptSubmit hook (Claude Code, Codex CLI): inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
   .action(async () => {
     try {
       // Kill-switch: lets a user disable the nudge without uninstalling /
@@ -3919,6 +3922,11 @@ program
           `The ${effective.decidedBy} environment variable overrides this choice — ` +
           `effective state right now: ${effective.enabled ? 'enabled' : 'disabled'}.`
         );
+      } else if (effective.decidedBy === 'dev-build') {
+        warn(
+          'This is a development build (it runs from a source checkout), which sends no telemetry. ' +
+          'The choice is saved for the releases on this machine; CODEGRAPH_TELEMETRY=1 switches this build on for a test.'
+        );
       }
       return;
     }
@@ -3932,6 +3940,7 @@ program
     const decidedBy: Record<typeof s.decidedBy, string> = {
       DO_NOT_TRACK: 'DO_NOT_TRACK environment variable',
       CODEGRAPH_TELEMETRY: 'CODEGRAPH_TELEMETRY environment variable',
+      'dev-build': 'development build: a source checkout sends nothing',
       config: 'your saved choice',
       default: 'default',
     };

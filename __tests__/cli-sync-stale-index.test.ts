@@ -51,8 +51,7 @@ beforeEach(async () => {
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
 describe('explicit CLI sync with stale extraction', () => {
-  it.each([29, 30])('keeps extraction-%i fork indexes stale until a full extraction rebuild', (stamp) => {
-    // Preserve warnings for both historical fork extraction generations.
+  it.each([29, 30, 33])('keeps extraction-%i fork indexes stale until a full extraction rebuild', (stamp) => {
     setStamp(stamp);
     expect(run('status').stdout).toContain(WARNING);
     expect(indexState()).toEqual({ stale: true, files: 1 });
@@ -62,10 +61,15 @@ describe('explicit CLI sync with stale extraction', () => {
     finally { before.close(); }
     expect(indexState().stale).toBe(true);
 
+    fs.appendFileSync(path.join(root, 'original.ts'), 'export const settings = {\n  /** Maximum allowed step duration. */\n  stepTimeout: 42,\n};\n');
     expect(run('index').status).toBe(0);
     const after = CodeGraph.openSync(root);
-    try { expect(after.getIndexBuildInfo().extractionVersion).toBe(EXTRACTION_VERSION); }
-    finally { after.close(); }
+    try {
+      expect(after.getIndexBuildInfo().extractionVersion).toBe(EXTRACTION_VERSION);
+      expect(after.searchNodes('stepTimeout').map(({ node }) => node)).toContainEqual(
+        expect.objectContaining({ kind: 'field', qualifiedName: 'settings::stepTimeout' }),
+      );
+    } finally { after.close(); }
     expect(indexState()).toEqual({ stale: false, files: 1 });
     expect(run('status').stdout).not.toContain(WARNING);
   }, 60_000);
