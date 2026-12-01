@@ -51,7 +51,7 @@ beforeEach(async () => {
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
 describe('explicit CLI sync with stale extraction', () => {
-  it.each([29, 30, 33])('keeps extraction-%i fork indexes stale until a full extraction rebuild', (stamp) => {
+  it.each([29, 30, 33, 34])('keeps extraction-%i fork indexes stale until a full extraction rebuild', (stamp) => {
     setStamp(stamp);
     expect(run('status').stdout).toContain(WARNING);
     expect(indexState()).toEqual({ stale: true, files: 1 });

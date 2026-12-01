@@ -67,7 +67,7 @@ jobs:
         env:
           CODEGRAPH_KERNEL_EXPECT: '1'
         run: >-
-          node -e "const a=require('node:assert/strict');const l=require('./dist/extraction/kernel/loader.js');const k=l.getKernel();a(k);const c=k.contractInfo();a.equal(c.languages.length,20);for(const v of c.languages)a(l.kernelSupports(v));a(!l.kernelSupports('objc'));console.log(JSON.stringify(c))"
+          node -e "const a=require('node:assert/strict');const l=require('./dist/extraction/kernel/loader.js');const k=l.getKernel();a(k);const c=k.contractInfo();a.equal(c.languages.length,29);const {kernelRoutes}=require('./dist/extraction/kernel/index.js');for(const v of c.languages){a(l.kernelSupports(v));a.equal(kernelRoutes(v),!['objc','pascal','cobol'].includes(v));}console.log(JSON.stringify(c))"
       - name: Verify kernel parity and Android tracing
         env:
           CODEGRAPH_KERNEL_EXPECT: '1'

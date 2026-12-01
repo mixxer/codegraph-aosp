@@ -21,5 +21,5 @@
  * turns the re-index hint into noise — keep it honest (see CLAUDE.md, "Honesty
  * in the product is load-bearing").
  */
-// Fork extraction-33 indexes predate JS/TS object-field extraction.
-export const EXTRACTION_VERSION = 34;
+// Fork extraction-34 indexes predate the ColdFusion scanner and Unicode fixes.
+export const EXTRACTION_VERSION = 35;

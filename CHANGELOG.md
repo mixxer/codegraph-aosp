@@ -12,9 +12,26 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
+- Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
+- Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
+- ArkTS now parses in the native Rust engine, so indexing HarmonyOS and OpenHarmony projects is faster.
+- Solidity now parses in the native Rust engine, so indexing Solidity projects is faster.
+- Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
+- When a project's index was built by an older version, `codegraph status` offers to rebuild it on the spot, and your AI agent now asks you whether to rebuild it and can run the rebuild for you.
+
+### Fixes
+
+- Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
+- A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+- A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
+- Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.
+
 #### Android/AOSP fork
 
-- Rebuild existing fork indexes to make JavaScript and TypeScript object fields searchable.
+- Rebuild existing fork indexes to recover symbols from previously skipped ColdFusion files and files affected by split Unicode characters, and to make JavaScript and TypeScript object fields searchable if upgrading from an older fork.
 
 ## [1.6.7] - 2026-11-30
 
