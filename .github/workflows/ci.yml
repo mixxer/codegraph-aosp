@@ -67,7 +67,7 @@ jobs:
         env:
           CODEGRAPH_KERNEL_EXPECT: '1'
         run: >-
-          node -e "const a=require('node:assert/strict');const l=require('./dist/extraction/kernel/loader.js');const k=l.getKernel();a(k);const c=k.contractInfo();a.equal(c.languages.length,29);const {kernelRoutes}=require('./dist/extraction/kernel/index.js');for(const v of c.languages){a(l.kernelSupports(v));a.equal(kernelRoutes(v),!['objc','pascal','cobol'].includes(v));}console.log(JSON.stringify(c))"
+          node -e "const a=require('node:assert/strict');const l=require('./dist/extraction/kernel/loader.js');const k=l.getKernel();a(k);const c=k.contractInfo();const expected='typescript tsx javascript jsx java python go c cpp rust csharp ruby php swift kotlin r lua luau scala dart nix vbnet terraform arkts solidity erlang objc pascal cobol cfscript cfquery'.split(' ');a.deepEqual([...c.languages].sort(),expected.sort());const {kernelRoutes}=require('./dist/extraction/kernel/index.js');for(const v of c.languages){a(l.kernelSupports(v));a(kernelRoutes(v),v);}console.log(JSON.stringify(c))"
       - name: Verify kernel parity and Android tracing
         env:
           CODEGRAPH_KERNEL_EXPECT: '1'
@@ -117,6 +117,7 @@ jobs:
           __tests__/security.test.ts
           __tests__/mcp-nested-repo-projectpath.test.ts
           __tests__/mcp-project-cache.test.ts
+          __tests__/rebuild-handover.test.ts
           --maxWorkers=2
 
   checks:

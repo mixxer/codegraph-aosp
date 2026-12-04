@@ -21,5 +21,5 @@
  * turns the re-index hint into noise — keep it honest (see CLAUDE.md, "Honesty
  * in the product is load-bearing").
  */
-// Fork extraction-34 indexes predate the ColdFusion scanner and Unicode fixes.
-export const EXTRACTION_VERSION = 35;
+// Fork extraction-35 indexes predate the updated ColdFusion grammar and Rust import resolution.
+export const EXTRACTION_VERSION = 36;

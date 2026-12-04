@@ -85,3 +85,78 @@ it('waits for a pinned read before finishing closeAll even with an empty cache',
   await closing;
   expect(closed).toBe(true);
 });
+
+it.each(['worker read', 'initial catch-up'] as const)('drains an explicit project’s %s before rebuilding it', async (phase) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-project-drain-')));
+  roots.push(root);
+  const projectPath = path.join(root, 'project');
+  const sibling = path.join(root, 'sibling');
+  const alias = path.join(root, 'alias');
+  for (const dir of [projectPath, sibling]) {
+    fs.mkdirSync(dir);
+    CodeGraph.initSync(dir).close();
+  }
+  fs.writeFileSync(path.join(projectPath, 'before.ts'), 'export function beforeRebuild() {}');
+  const writer = CodeGraph.openSync(projectPath);
+  await writer.indexAll();
+  writer.close();
+  if (process.platform !== 'win32') fs.symlinkSync(projectPath, alias, 'dir');
+
+  __setLoadCodeGraphForTests(CodeGraph);
+  handler = new ToolHandler(null);
+  const h = handler;
+  let resume!: () => void;
+  let signal!: () => void;
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  const entered = new Promise<void>(resolve => { signal = resolve; });
+  const release = vi.fn((cg: CodeGraph) => cg.close());
+  h.setProjectLifecycle({
+    open: (_root, open) => open(),
+    activate: async cg => {
+      if (phase === 'initial catch-up' && cg.getProjectRoot() === projectPath) {
+        signal();
+        await paused;
+      }
+    },
+    release,
+  });
+  const internals = h as unknown as {
+    getCodeGraph(projectPath: string): CodeGraph;
+    dispatchTool(): Promise<{ content: [{ type: 'text'; text: string }] }>;
+  };
+  const original = internals.getCodeGraph(projectPath);
+  if (phase === 'worker read') {
+    vi.spyOn(internals, 'dispatchTool').mockImplementationOnce(async () => {
+      signal();
+      await paused;
+      expect(original.searchNodes('beforeRebuild').length).toBeGreaterThan(0);
+      return { content: [{ type: 'text', text: 'beforeRebuild' }] };
+    });
+  }
+  const args = { projectPath: process.platform === 'win32' ? projectPath : alias, query: 'beforeRebuild' };
+  const read = phase === 'worker read' ? h.executeReadTool('codegraph_search', args) : h.execute('codegraph_search', args);
+  await entered;
+  const draining = h.releaseProjectForRebuild(projectPath);
+  try {
+    const during = await h.executeReadTool('codegraph_search', args);
+    expect(during.isError).not.toBe(true);
+    expect(JSON.stringify(during.content)).toContain('rebuild is in progress');
+    expect(release).not.toHaveBeenCalledWith(original);
+    const other = await h.execute('codegraph_search', { projectPath: sibling, query: 'anything' });
+    expect(other.isError).not.toBe(true);
+    expect(JSON.stringify(other.content)).not.toContain('rebuild is in progress');
+  } finally {
+    resume();
+    await draining;
+  }
+  expect(release).toHaveBeenCalledExactlyOnceWith(original);
+  const old = await read;
+  expect(JSON.stringify(old.content)).toContain(phase === 'worker read' ? 'beforeRebuild' : 'rebuild is in progress');
+  fs.unlinkSync(path.join(projectPath, 'before.ts'));
+  fs.writeFileSync(path.join(projectPath, 'after.ts'), 'export function afterRebuild() {}');
+  const fresh = CodeGraph.openSync(projectPath);
+  await fresh.indexAll();
+  fresh.close();
+  const next = await h.execute('codegraph_search', { ...args, query: 'afterRebuild' });
+  expect(JSON.stringify(next.content)).toContain('afterRebuild');
+});

@@ -242,4 +242,56 @@ fn main() {
     cobol.flag_if_supported("-utf-8"); // msvc
     cobol.compile("tree-sitter-cobol");
     println!("cargo:rerun-if-changed=grammars/cobol");
+
+    // CFML grammars (cfscript, cfquery) — vendored C. cfmleditor/
+    // tree-sitter-cfml at tag v0.26.46 (0e5d3c34a9219d5a4cad466f83aa3ca3cc3f0a70)
+    // with docs/grammars/tree-sitter-cfml.patch applied to the cfquery scanner:
+    // the bytes src/extraction/wasm/tree-sitter-cfscript.wasm and
+    // tree-sitter-cfquery.wasm are built from (docs/grammars/tree-sitter-cfml.md).
+    // The layout is upstream's, so cfquery/src/scanner.c's
+    // `#include "../../common/scanner.h"` resolves as it does there. The crate
+    // tree-sitter-cfml builds the unpatched scanners and cannot be patched,
+    // hence the vendoring.
+    //   cfscript/src/parser.c  edcbffa53d87ab4a885406a40de00e2a66aa65b1720711142027ea34beea7c8a (upstream's)
+    //   cfscript/src/scanner.c 4a550bdc7cedf2f4f487314f83f52cacec4b1017a50492ebe87cb850c4543f0b (upstream's)
+    //   cfquery/src/parser.c   f3f323d93763df6f361bf9c9ba9f9bb16dbe3cf2b36a893b66d1a5bf03cf3aa9 (upstream's)
+    //   cfquery/src/scanner.c  95a1baf363785e205e9b3198bbbdba56b3bac766ae08aa2856b7e964b6cb9280 (patched)
+    //   common/scanner.h       03d59ea0b8891effe7b29d9f9c913338a21ae377687da437dd00e3b18f91bbc7 (upstream's)
+    //   common/tag.h           2a68876866d9e73ddbc0d921572e1f23e1784ea3c002f72d1c56f0fc5e5a2753 (upstream's)
+    // The scanners are compiled through cg_cfscript_scanner.c /
+    // cg_cfquery_scanner.c, which include cg_wctype.h and then the scanner
+    // unchanged: the wide-character functions the scanners call answer from
+    // tables taken from the wasm runtime (web-tree-sitter 0.25.10's musl), not
+    // from the platform's C library, which classifies non-ASCII characters
+    // differently (MSVC's 16-bit wint_t, its U+00A0 space, letters and digits
+    // of every script). Flags crib the crate's bindings/rust/build.rs.
+    for (lang, scanner) in [
+        ("cfscript", "grammars/cfml/cg_cfscript_scanner.c"),
+        ("cfquery", "grammars/cfml/cg_cfquery_scanner.c"),
+    ] {
+        let mut cf = cc::Build::new();
+        cf.include(format!("grammars/cfml/{lang}/src"));
+        cf.file(format!("grammars/cfml/{lang}/src/parser.c"));
+        cf.file(scanner);
+        cf.flag_if_supported("-std=c11");
+        cf.flag_if_supported("-Wno-unused-parameter");
+        cf.flag_if_supported("-Wno-unused-value");
+        cf.flag_if_supported("-Wno-unused-function");
+        cf.flag_if_supported("-Wno-implicit-fallthrough");
+        cf.flag_if_supported("-utf-8"); // msvc
+        cf.compile(&format!("tree-sitter-{lang}"));
+    }
+    println!("cargo:rerun-if-changed=grammars/cfml");
+
+    // Windows: a failed C assertion in this addon (the tree-sitter runtime's
+    // and the grammars' are live: no NDEBUG) prints to stderr and ends the
+    // process. Without this the CRT the addon links (the dynamic UCRT; node.exe
+    // carries its own static CRT, so it never tells this one it is a console
+    // program) opens a modal "Assertion failed!" dialog, and an indexer or MCP
+    // server blocks behind a window nobody sees. src/crt_error_mode.c, called
+    // once from the module's init (lib.rs).
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+        cc::Build::new().file("src/crt_error_mode.c").compile("cg-crt-error-mode");
+        println!("cargo:rerun-if-changed=src/crt_error_mode.c");
+    }
 }
