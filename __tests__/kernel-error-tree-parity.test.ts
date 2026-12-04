@@ -50,6 +50,38 @@
  *    full objects, in order, errors included; LF and CRLF. A broken file
  *    outside ASCII still defers; a clean one does not. The differences the
  *    walker had on clean trees before it read trees with errors.
+ * 2n. PHP (policy Ascii): all-ASCII broken files and templates extract
+ *    through the kernel without deferring and equal the reference in full
+ *    objects, in order, errors included, on the text the preParse wrote; LF
+ *    and CRLF. A broken PHP file outside ASCII still defers; a clean one does
+ *    not. The differences the walker had on clean trees before.
+ * 2o. C# (policy Ascii): broken files extract through the kernel without
+ *    deferring and equal the reference in full objects, in order, errors
+ *    included, on the pre-parsed text both arms parse; LF and CRLF. A broken
+ *    file outside ASCII still defers (unless the preParse blanked its only
+ *    character outside ASCII); a clean one does not. The differences the
+ *    walker had on clean trees before it read trees with errors.
+ * 2p. Ruby (policy Ascii): all-ASCII broken files extract through the kernel
+ *    without deferring and equal the reference in full objects, in order,
+ *    errors included; LF and CRLF; the differences its walker had on clean
+ *    trees before. A broken Ruby file outside ASCII still defers; a clean one
+ *    does not.
+ * 2q. Swift (policy Ascii): all-ASCII broken files extract through the kernel
+ *    without deferring and equal the reference in full objects, in order,
+ *    errors included, on the text the composition pre-parse gives both arms;
+ *    LF and CRLF; the differences its walker had on clean trees before. A
+ *    broken Swift file outside ASCII still defers; a clean one does not.
+ * 2r. Kotlin (policy Ascii): all-ASCII broken files extract through the
+ *    kernel without deferring and equal the reference in full objects, in
+ *    order, errors included, on the pre-parsed text both arms parse; LF and
+ *    CRLF; a PHANTOM error (the flag and no ERROR or MISSING node a cursor
+ *    shows) is read too. A broken Kotlin file outside ASCII still defers; a
+ *    clean one does not. The differences the walker had on clean trees before.
+ * 2s. Scala (policy Ascii): broken files, with braces and without, extract
+ *    through the kernel without deferring and equal the reference in full
+ *    objects (an edge's metadata too), in order, errors included; LF and CRLF,
+ *    spaces and tabs; the differences its walker had on clean trees before. A
+ *    broken Scala file outside ASCII still defers; a clean one does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1729,6 +1761,875 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     }
   });
 
+  describe('2n. PHP reads its all-ASCII trees with errors natively', () => {
+    // The route point hands the kernel the text PHP's preParse wrote (old string offsets
+    // `$s{0}` as brackets), and the reference reads that same text: the tree's state is the
+    // pre-parsed text's.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.php!.preParse!(s, filePath);
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertPhpParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'php';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('php', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'php');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'php');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: an edge's metadata, in full.
+      expect(viaKernel!.edges.map((e) => e.metadata), `${filePath}: edge metadata`).toEqual(viaWasm.edges.map((e) => e.metadata));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('php is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('php')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.php', 30], ['broken-template.php', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertPhpParity(`src/${name}`, read(name), 'E', minNodes);
+        assertPhpParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, PHP's table).
+    const P = '<?php\n';
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the program, of a body and of a class body': P + 'function f() {\n  $$\n  g(1);\n}\n$$ ;\nclass A {\n  public function m() { }\n  $$$\n  public function n() { o(); }\n}\n',
+      'a parameter list that never closes, then a good function': P + 'function f($a {\n  g($a);\n}\nfunction h() { f(1); }\n',
+      'a closure where a nested function was expected: walked as the body\'s code': P + 'function outer() {\n  function ($x) { inner(); }\n  function named() { k(); }\n  after();\n}\n',
+      'a method written outside any class: a function': P + 'public function m() { x(); }\nfunction f() {}\n',
+      'properties whose type is broken, and one named by a zero-width MISSING name': P + 'class A {\n  public ? $a;\n  public | $b;\n  private static  $c;\n  public int $;\n  public readonly $d\n  var : $e;\n  public $f = ;\n}\n',
+      'a property whose first child is an attribute or a comment': P + 'class A {\n  #[Attr] public int $x;\n  /* c */ public $y;\n  public /* t */ $z;\n}\nclass B { public function f( { } }\n',
+      'property hooks with an error': P + 'class A {\n  public string $x { get => $this->y(; set { $this->x = f($value); }\n  public int $n;\n}\n',
+      'use declarations with nothing to import': P + 'use ;\nuse A\\{B, ;\nuse A\\{B as , C};\nuse function ;\nuse A\\B as ;\nuse \\;\nuse A\\{};\nfunction f() {}\n',
+      'grouped uses with a nested name, an alias and empty clauses': P + 'use A\\{B\\C, D\\E as F, G};\nuse A\\{B\\C, , };\n',
+      'trait uses with nothing to use': P + 'class A {\n  use B, ;\n  use ;\n  use C { foo as bar; }\n  use \\D\\E, F\\G;\n}\n',
+      'includes whose path is cut short': P + 'include ;\nrequire __DIR__ . ;\ninclude __DIR__ . \'/a.php\' .;\nrequire(dirname(__FILE__) . \'/x.php\'\ninclude \'b.php\'\nfunction f() { require_once __DIR__ . \'/c.php\'; g(; }\n',
+      'includes from the file\'s directory and the web root beside errors': P + 'require dirname( . \'/a.php\';\nrequire dirname(__FILE__, ) . \'/b.php\';\nrequire __DIR__ . DIRECTORY_SEPARATOR . ;\nrequire $_SERVER[\'DOCUMENT_ROOT\'] . ;\nrequire $_SERVER[] . \'/d.php\';\nrequire __DIR__ .. \'/c.php\';\nrequire __DIR__ + \'/d.php\';\n',
+      'a `dirname` the file declares, in an ERROR': P + 'namespace App;\nfunction dirname( { }\nrequire dirname(__FILE__) . \'/a.php\';\n',
+      'a `use function` of `dirname` in an ERROR': P + 'namespace App;\n$$ use function Foo\\dirname;\nrequire dirname(__FILE__) . \'/a.php\';\n',
+      'a `use function` group of `dirname` that never closes': P + 'namespace App {\nuse function Foo\\{dirname, ;\nrequire dirname(__FILE__) . \'/a.php\';\n',
+      'namespaces with no name, cut short, after an error, twice': P + 'namespace ;\nclass A {}\nnamespace B\\;\nclass C { function m() { $$ } }\n$$ ;\nnamespace D;\nclass E {}\n',
+      'a braced namespace that never closes': P + 'namespace A {\nclass B { function m() { n(); } }\n',
+      'class heritage clauses cut short': P + 'class A extends {}\nclass B implements , C {}\nclass C extends D, E implements {}\ninterface I extends A, { }\nclass F extends /* c */ G implements /* d */ H {}\n',
+      'constants with no name or no value': P + 'const A = , B = 2;\nconst = 1;\nclass K {\n  const = 1;\n  const X;\n  const Y = 2, = 3;\n}\n',
+      'an enum with broken cases': P + 'enum E: string implements I, {\n  case A = ;\n  case ;\n  case B\n  case C = \'c\';\n  const X = self::A;\n  public function m() { return self::C; }\n}\n',
+      'anonymous classes with errors': P + 'function f() {\n  $o = new class(1) extends B implements C { public function m() { x(); } };\n  $p = new class { function n( { } };\n}\n$q = new class extends { };\n',
+      'member, scoped and function calls cut short': P + 'function f() {\n  $a->(1);\n  $a->b(\n  A::(1);\n  A::b()->(2);\n  A::b(1)->c(\n  $this->x->m(\n  f(...\n  \\Ns\\g(1;\n  ($h)(2;\n}\n',
+      'instantiations and parent calls cut short': P + 'function f() {\n  new A(\n  new (\n  new $cls(;\n  new \\App\\M\\User(;\n  new static(;\n  parent::__construct(;\n  self::m(;\n  static::n(\n}\n',
+      'static member reads beside errors': P + 'function f() {\n  $x = A::;\n  $y = A::$;\n  $z = B::C;\n  $w = Foo::class;\n  $u = A::B::C(;\n}\n',
+      'function values in arguments that never close': P + 'function cmp($a, $b) {}\nfunction f($a) {\n  usort($a, \'cmp\'\n  array_map([$this, \'m\'\n  call_user_func([A::class, \'n\'], ;\n  array_filter($a, "cmp", ;\n  usort($a, \' cmp \');\n}\n',
+      'return and parameter types cut short': P + 'function f(): ? {}\nfunction g(): A| {}\nfunction h(): \\ {}\nfunction k(A $a, ? $b, B| $c, $d = , int ...$e) { g(; }\nclass K { function j(): ?self { } function k(): \\A\\B { $$ } }\n',
+      'a string that never closes': P + 'function f() { g(); }\n$a = "abc; function h() { k(); }\n',
+      'a heredoc and a nowdoc without their end': P + 'function f() { g(); }\n$a = <<<EOT\nabc {$x->y()}\nfunction h() { k(); }\n$b = <<<\'EOD\'\nx\n',
+      'a heredoc whose indented end is followed by an error': P + 'function f() {\n  $a = <<<EOT\n    x {$y}\n    EOT . g(;\n  h();\n}\n',
+      'the alternative syntax across islands, cut short': '<html><?php if ($a): ?><p><?= f($b) ?></p><?php foreach ($c as $d): ?><?= g($d) ?>\n<?php endif; ?></html>\n',
+      'short open tags and short echo tags with errors': '<p><? echo g(); ?></p>\n<?= h( ?>\n<?php function k() { m(); } ?>\n',
+      'a template of islands, one cut short': '<div><?php function a() { b(); } ?><span><?= c( ?></span><?php class D { function e() { f(); } } ?></div>\n',
+      '`__halt_compiler` without its semicolon': P + 'function f() { g(); }\n__halt_compiler()\nfunction h() {}\n',
+      'match arms, arrow functions and closures cut short': P + 'function f($x) {\n  $m = match($x) { 1 => g(), 2 => , default => h( };\n  $g = fn($y) => h($y;\n  $k = function () use ($a, ) { h(); };\n}\n',
+      'attributes that never close': P + '#[Attr(\nfunction f() { g(); }\n#[A] class {\n}\n#[B(1)] function h() {}\n',
+      'value reads beside errors': P + 'const MAX_ITEMS = 10;\nclass A {\n  const LIMIT_X = 3;\n  function m() { return MAX_ITEMS + self::LIMIT_X + ; }\n}\nfunction f() { return MAX_ITEMS * ; }\nenum E { const LIMIT_Y = 2; case A; function m() { return self::LIMIT_Y (; } }\n',
+      'interface and abstract methods cut short': P + 'interface I { public function a(); public function b(; public function c(): Foo; }\nabstract class A { abstract public function a(); abstract protected function b( ; public static function c() { d(); } }\n',
+      'doc comments above broken declarations': P + '/** doc */\nfunction f() {}\n# hash doc\nfunction g( {}\n// line\nclass A { /** m */ function m() {} /* x */ $$ }\n',
+      'a class or a function that never closes at the end of the file': P + 'function a() { b(); }\nclass C {\n  function d() { e(); }\n',
+      'nothing but an error (no symbol: the parse warning)': P + '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertPhpParity('src/shape.php', text);
+        assertPhpParity('src/shape-crlf.php', crlf(text));
+      });
+    }
+
+    it('an old string offset the preParse rewrote, in a file whose tree still has an error', () => {
+      const text = P + 'function f($code) {\n  $c = $code{0};\n  $d = $this->name{1};\n  g(;\n}\nfunction h() { return $s{2}; }\n';
+      // The preParse changed the text, and the text it wrote still has an error.
+      expect(preParsed('src/offsets.php', text)).not.toBe(text);
+      for (const source of [text, crlf(text)]) assertPhpParity('src/offsets.php', source, 'E', 3);
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s; a namespace, a use and an include are symbols', () => {
+      for (const text of [P + '$$$ ( ( (\n', '<p><?= ( ( (\n']) {
+        const result = assertPhpParity('src/only-errors.php', text);
+        expect(result.errors).toEqual([
+          {
+            message: 'src/only-errors.php: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+            severity: 'warning',
+            code: 'parse_error',
+          },
+        ]);
+      }
+      for (const head of ['namespace A;\n', 'use A\\B;\n', "include 'a.php';\n"]) {
+        expect(assertPhpParity('src/symbol.php', `${P}${head}$$$ ( ( (\n`).errors, head).toEqual([]);
+      }
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.php');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('php', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.php', source, 'php', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The pattern holds no line end, so a CRLF checkout (Windows) is repaired too, and a
+      // pattern that matches nothing fails here by name.
+      const clean = wide.replace('"ü😀" . $name;', '"ü😀" . $name);');
+      expect(clean).not.toBe(wide);
+      assertPhpParity('src/clean-wide.php', clean, 'C', 5);
+      assertPhpParity('src/clean-wide-crlf.php', crlf(clean), 'C', 5);
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change: a callable
+    // string's content is trimmed with JavaScript's trim() (U+FEFF goes, U+0085 stays).
+    const CLEAN_BEFORE: Record<string, string> = {
+      'a callable string ending in a NEXT LINE': P + 'function cmp($a, $b) {}\nfunction f($a) { usort($a, "cmp\u0085"); }\n',
+      'a callable string starting with a BOM': P + 'function cmp2($a, $b) {}\nfunction f($a) { usort($a, "\ufeffcmp2"); }\n',
+      'an array callable whose method ends in a NEXT LINE': P + 'class A { function m() {} function f($a) { return array_map([$this, "m\u0085"], $a); } }\n',
+      'an array callable whose method starts with a BOM': P + 'class A { function m() {} function f($a) { return array_map([$this, "\ufeffm"], $a); } }\n',
+      'a qualified callable string wrapped in BOMs': P + 'function f($a) { usort($a, "\ufeffA::cmp\ufeff"); }\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN_BEFORE)) {
+      it(`clean tree read differently before: ${shape}; broken, it defers`, () => {
+        for (const source of [text, crlf(text)]) assertPhpParity('src/clean.php', source, 'C', 2);
+        // Outside ASCII with an error after it: deferred by policy.
+        expect(() => kernel.extractFile('src/broken.php', `${text}function broken( { }\n`, 'php', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      });
+    }
+  });
+
+  describe('2o. C# reads its all-ASCII trees with errors natively', () => {
+    // The route point hands the kernel the pre-parsed text (`#if` / `#elif` / `#else` /
+    // `#endif` lines blanked, offsets kept), and the reference reads that text too.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.csharp?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertCsParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'csharp';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('csharp', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'csharp');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'csharp');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('csharp is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('csharp')).toBe('ascii');
+    });
+
+    it('broken-shapes.cs, LF and CRLF', () => {
+      assertCsParity('src/broken-shapes.cs', read('broken-shapes.cs'), 'E', 25);
+      assertCsParity('src/crlf-broken-shapes.cs', crlf(read('broken-shapes.cs')), 'E', 25);
+    });
+
+    // One shape per text (kernel-error-trees.md, C#'s table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      // `typeText ? \`${typeText} ${name}\` : name`: the type child is an `ERROR` holding a lone `:`,
+      // whose text `replace(/^:\s*/, '')` leaves empty.
+      'a property whose type is a lone colon': 'class A { Foo : P { get; } }\n',
+      'a property after a modifier and a colon; an accessor that never closes': 'class A { public : X { get; } int P { get => G(; } }\n',
+      'fields whose type or name is cut short': 'class A { public = 5; int a, ; static readonly X = ; const int MAX = ; }\n',
+      'a namespace without a name, then a good one': 'namespace { class A { void M() { G(); } } }\nnamespace B { class C {} }\n',
+      'a file-scoped namespace over a class that never closes': 'namespace N;\nclass A { void M() { G(); }\nusing X;\nclass B {}\n',
+      'base lists cut short': 'class A : { }\nclass B : Base<T, { }\nclass C : I1, , I2 { }\n',
+      'a primary constructor parameter without a name': 'class A(IRepo r, ICache ) : Base(r) { void M() => r.Get(; }\n',
+      'records whose parameter lists never close': 'record R(int A, Foo B;\nrecord struct S(Bar X) { }\nreadonly record struct Q(;\n',
+      'an enum member without a name; an enum value cut short': 'enum E : byte { A, = 2, B, [Obsolete] C = }\nclass U { int F() => (int)E.A; }\n',
+      'a method without a name': 'class A { void (int x) { G(x); } int K() => 1; }\n',
+      'a parameter list that never closes': 'class A { public static async Task<Foo> M(int a, Foo b { await G(); } }\n',
+      'a constructor initializer that never closes': 'class A { A() : base(G() { } ~A() { H(); } }\n',
+      'a method without a body beside a block that reads a constant': 'class A { void M() ; { var y = MAXV; } const int MAXV = 3; }\n',
+      'property and field initializers cut short (`new(` and `=`)': 'class A { List<Foo> P { get; } = new(; Foo Q => new(); int R = ; }\n',
+      'top-level statements with an error': 'var x = F(;\nConsole.WriteLine(x);\nvoid Local() { G(); }\nclass P { }\n',
+      'using directives with nothing to import': 'using ;\nusing static ;\nusing A = ;\nusing global::;\nglobal using X;\nclass C {}\n',
+      'calls cut short (`?.`, `!.`, a parenthesized callee, a generic callee)': 'class A { void M() { a?.B(; x!.Y(; Foo.Create(.Bar(); (myDel)(; nameof(; Foo<int(; } }\n',
+      'chained calls beside errors': 'class A { void M() { Foo.Create(1).Bar(; svc.Get().Run(); x?.Y?.Z(); a!.b!.C(; } }\n',
+      'object creations cut short': 'class A { void M() { var a = new (); var b = new Foo<(; var c = new Ns.(; var d = new global::X.Y(); } }\n',
+      'static member reads and function values beside errors': 'class A { int M() => Foo.Bar + Baz.Q.R +; void N() { btn.Click += Handler; Run(Handler, this.Run0, worker.Run; Action a = Handler, b = ; } void Handler() {} void Run0() {} }\n',
+      'attribute lists that never close': '[Foo(] class A {}\n[assembly: X(]\nclass B { [Get("/x"] void M() {} }\n',
+      'interfaces and a struct with broken members': 'interface I { void M(; int P { get; } }\ninterface J<T> where T : { }\nstruct S { int x; void M( { } }\n',
+      // The preParse blanks the directives and keeps both branches: two openings of one block.
+      'both branches of an `#if` kept, one closing': 'class A {\n#if X\n  void M() {\n#else\n  void M(int a) {\n#endif\n    G();\n  }\n}\n',
+      'an `#if` that opens a class it never closes': 'class A { const int MAXV = 3; void M() { G(MAXV); } }\n#if X\nclass B {\n#endif\n',
+      'syntax newer than the grammar (`allows ref struct`, an extension block)': 'ref struct S<T> where T : allows ref struct { }\nclass A { extension(int x) { void M() {} } }\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertCsParity('src/Shape.cs', text);
+        assertCsParity('src/ShapeCrlf.cs', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; a namespace and an import are symbols', () => {
+      const result = assertCsParity('src/OnlyErrors.cs', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.cs: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertCsParity('src/ImportOnly.cs', 'using A.B;\n$$$ ( ( (\n').errors).toEqual([]);
+      expect(assertCsParity('src/NamespaceOnly.cs', 'namespace N;\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.cs');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('csharp', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/BrokenWide.cs', source, 'csharp', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The pattern holds no line end, so a CRLF checkout (Windows) is repaired too, and a
+      // pattern that matches nothing fails here by name.
+      const clean = wide.replace('Grüße("ü😀";', 'Grüße("ü😀");');
+      expect(clean).not.toBe(wide);
+      assertCsParity('src/CleanWide.cs', clean, 'C', 5);
+      assertCsParity('src/CleanWideCrlf.cs', crlf(clean), 'C', 5);
+    });
+
+    it('a broken file whose only characters outside ASCII are on directive lines the preParse blanks is read', () => {
+      // The ASCII test is made on the text the kernel is given, the pre-parsed one; the
+      // reference reads nothing from the source as written.
+      for (const text of ['#if FOO // é😀\nclass A { void M( { G(); } }\n#endif\n', 'class A {\n#if NET // ü\n  void M() {\n#else\n  void M(int a) {\n#endif\n    G();\n  }\n}\n']) {
+        for (const source of [text, crlf(text)]) {
+          // eslint-disable-next-line no-control-regex
+          expect(/^[\x00-\x7f]*$/.test(source)).toBe(false);
+          // eslint-disable-next-line no-control-regex
+          expect(/^[\x00-\x7f]*$/.test(preParsed('src/Directive.cs', source))).toBe(true);
+          assertCsParity('src/Directive.cs', source, 'E', 2);
+        }
+      }
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change: the reference's
+    // `trim()` is JavaScript's, for which U+FEFF is a space. Each defers with an error after it
+    // (policy Ascii).
+    const CLEAN_BEFORE: Record<string, string> = {
+      'a return type whose last segment begins with a BOM': 'class A { Ns.﻿Foo M() => null; }\n',
+      'an instantiated type whose last segment begins with a BOM': 'class A { void M() { var a = new Ns.﻿Foo(); } }\n',
+      'an instantiated generic type with a BOM before its type arguments': 'class A { void M() { var a = new Foo﻿<int>(); } }\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN_BEFORE)) {
+      it(`clean tree read differently before: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) assertCsParity('src/Clean.cs', source, 'C', 3);
+        expect(() => kernel.extractFile('src/Broken.cs', `${text}class Z { void N( { } }\n`, 'csharp', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      });
+    }
+  });
+
+  describe('2p. Ruby reads its all-ASCII trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertRubyParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'ruby';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('ruby', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'ruby');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'ruby');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('broken-shapes.rb, LF and CRLF', () => {
+      assertRubyParity('lib/broken-shapes.rb', read('broken-shapes.rb'), 'E', 15);
+      assertRubyParity('lib/crlf-broken-shapes.rb', crlf(read('broken-shapes.rb')), 'E', 15);
+    });
+
+    // One shape per text (kernel-error-trees.md, Ruby's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the file, of a method body and of a class body': 'def f\n  x )\n  g(1)\nend\nclass A\n  ] b\n  def m; n; end\nend\n',
+      // `nestedName && nestedName !== '<anonymous>'`: an empty name is falsy, so the def is
+      // walked as any node and its calls are the enclosing method's.
+      'a def in a body named by a zero-width MISSING identifier: walked as any node': 'def outer\n  def;(inner(1)\n  end\n  after\nend\n',
+      // `if (calleeName && …)`: an identifier that is a zero-width MISSING node is no call.
+      'a bare call that is a zero-width MISSING identifier: no call': 'def o\n,do B\nend\ndef p; q; end\n',
+      'a def named by a zero-width MISSING identifier under an ERROR at file level': 'if def;$b|\nreturn then{then 1 :\n',
+      'a def named by a zero-width MISSING identifier in a class that never closes': 'class K\n  def o\n  if def;end<\n\n',
+      'visibility calls beside an ERROR': 'class A\n  private\n  def a; end\n  )\n  def b; end\n  protected :x\n  def c; end\nend\n',
+      'a visibility call before a def whose parameters never close': 'class A\n  private :x\n  def a; end\n  def b(; end\n  def c; end\nend\n',
+      'defs under an ERROR at file level, after a visibility call': 'private :x\ndef a; end\n$$ (\ndef b; end\n',
+      'a call whose arguments never close; calls without a method name': 'def f\n  a.\n  b.c(\n  Foo.new(\n  ::Bar.new.x\nend\n',
+      'include, extend and prepend with broken arguments': 'class A\n  include M, \n  extend(\n  prepend N::\nend\n',
+      'requires with a broken argument': "require 'a/b\nrequire_relative\nrequire(\ndef f; end\n",
+      'a class and a module without a name or a body': 'class < Base\n  def a; end\nend\nclass ; end\nmodule\n  def a; end\nend\nmodule ::\n  def b; end\nend\n',
+      'a singleton class with a broken member, and a class method': 'class A\n  class << self\n    def a; end\n    def b(\n  end\n  def self.c; end\nend\n',
+      'constant assignments beside an error': 'class A\n  MAXV = )\n  LIMIT = 1\n  def f; LIMIT; end\nend\nTOP_VAL = (\n',
+      'function values and hook symbols beside an error': 'def cb; end\ndef f\n  run(method(:cb), &method(:cb)\n  before_action :auth, \nend\n',
+      'heredocs and %-literals that never close': 'def f\n  g(<<~A, <<-B)\n    x #{h(<<~C)}\n  A\n  z\nend\nx = %w[a b\ny = %i(c d)\n',
+      'templating left in the source': '<% if x %>\ndef f\n  <%= g %>\nend\n<% end %>\n',
+      'nothing but an error (no symbol: the parse warning)': ') ] }\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertRubyParity('lib/shape.rb', text);
+        assertRubyParity('lib/shape-crlf.rb', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // path.posix.normalize('lib/../') is './', which holds a `/`: a `./.rb` file reference.
+      'require_relative of the folder above, with a trailing slash': 'require_relative "../"\nrequire_relative "../x"\ndef f; end\n',
+      // `.trim()` is JavaScript's: a BOM at the ends of the path goes, a NEXT LINE stays.
+      'a required path with a BOM at its ends': 'require "﻿foo/bar﻿"\ndef f; end\n',
+      'a required path that starts with a NEXT LINE': 'require "\u0085baz/qux"\ndef f; end\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertRubyParity('lib/clean.rb', text, 'C');
+        assertRubyParity('lib/clean-crlf.rb', crlf(text), 'C');
+        const broken = `${text}def z(\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertRubyParity('lib/broken.rb', broken);
+        else expect(() => kernel.extractFile('lib/broken.rb', broken, 'ruby', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertRubyParity('lib/only_errors.rb', ') ] }\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'lib/only_errors.rb: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertRubyParity('lib/import_only.rb', "require 'a'\n) ] }\n").errors).toEqual([]);
+    });
+
+    it('Ruby is on policy Ascii: a broken file outside ASCII defers, a clean one does not', () => {
+      expect(kernel.debugErrorTreePolicy('ruby')).toBe('ascii');
+      const wide = read('broken-wide.rb');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('ruby', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('lib/broken-wide.rb', source, 'ruby', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('greet("ü😀", name', 'greet("ü😀", name)');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('ruby', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      expect(() => kernel.extractFile('lib/clean-wide.rb', clean, 'ruby', BUDGET_MS)).not.toThrow();
+      assertRubyParity('lib/clean-wide.rb', clean, 'C', 4);
+    });
+  });
+
+  describe('2q. Swift reads its all-ASCII trees with errors natively', () => {
+    // The route point runs Swift's preParse (a composition's line-leading `&` moved up a line) and
+    // the kernel parses its output, as the reference does: the tree compared is that text's.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.swift?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertSwiftParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'swift';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('swift', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'swift');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'swift');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: an edge's metadata, in full.
+      expect(viaKernel!.edges.map((e) => e.metadata), `${filePath}: edge metadata`).toEqual(viaWasm.edges.map((e) => e.metadata));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('swift')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.swift', 20], ['broken-ifdef.swift', 8], ['broken-newer.swift', 8]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertSwiftParity(`Sources/${name}`, read(name), 'E', minNodes);
+        assertSwiftParity(`Sources/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Swift's table).
+    const SHAPES: Record<string, string> = {
+      'an import with nothing to import': 'import\nimport Foo.\n@testable import\nfunc f() { g() }\n',
+      'a function named by a zero-width MISSING identifier': 'func (x: Int) { g(x) }\nfunc k() {}\n',
+      'a function written in a body without a name: walked as any node': 'func outer() {\n    func (x: Int) { inner() }\n    func named() { k() }\n    after()\n}\n',
+      'a function written in a body named by a number': 'func outer() {\n    func 1() { inner() }\n    after()\n}\n',
+      // With a return type the name is a `bang` around a zero-width MISSING `!`: its text is empty,
+      // so the reference walks it as any node and its calls are the enclosing function's (the
+      // walker before extracted it: no node, body unwalked).
+      'a function written in a body whose name is empty, with a return type: walked as any node':
+        'func outer() {\n    func (x: Int) -> Int { inner() }\n    func () async throws -> Int { func (y: Int) -> Int { deep() } }\n    after()\n}\nfunc cb() {}\nclass C {\n    var p: Int {\n        func (x: Int) -> Int { run(cb) }\n        return 1\n    }\n}\n',
+      'a call through a #selector written as a member, and one cut short': 'func f() {\n    a.#selector(b)(x)\n    #selector(A.b)(x\n}\n',
+      'an extension of a member type whose last segment is missing': 'extension KF. { func m() { n() } }\nstruct S {}\n',
+      'a class, a struct and a protocol named by nothing': 'class : Base { func m() { n() } }\nstruct { func o() {} }\nprotocol : P {}\nfunc k() {}\n',
+      'an optional return type that holds no user type, then a type': 'func f() -> [Int]? Foo { g() }\nfunc k() -> Foo? { nil }\n',
+      'enum entries cut short': 'enum E { case a, , b; case = 1; case c(Int, ; indirect case d }\nfunc f() -> E { .a }\n',
+      'properties cut short in a type': 'class A {\n  @State var a = \n  static let = 1\n  var : Int\n  var body: some View {\n    Text(f(\n  }\n  let x = g()\n}\n',
+      'accessors and observers with errors': 'class A {\n  var x: Int { get { g() } set { h( } }\n  var y = 1 { didSet { z() } willSet { }\n}\n',
+      'a property wrapper whose arguments never close': 'class A {\n  @Siblings(through: Pivot.self, from: \\.$a, to: \n  var tags: [Tag]\n}\n',
+      'calls whose arguments never close; member calls without a name': 'func f() {\n    g(1\n    a.b().c(\n    a.()\n    self.\n    x.0.y()\n}\nfunc h() {}\n',
+      'call wrappers and type paths beside an error': 'func f() {\n    try! A().b(\n    !store.contains(x\n    API.Route.Get.query(on: \n    -(a + b)\n    .success(\n}\n',
+      'literal receivers and parenthesized callees beside an error': 'func f() {\n    "x".count()\n    5.advanced(\n    (g)(1)\n    ( h )(2)\n    (a.b)(\n}\n',
+      'function values beside an error': 'func cb() {}\nfunc f() {\n    run(cb, \n    x.handler = cb\n    go(value: value, other: cb\n    t.addTarget(self, action: #selector(cb), for: \n}\n',
+      'static constants read beside an error': 'struct S {\n  static let MAXV = 1\n  static var LIMIT_X = MAXV + \n  func f() -> Int { MAXV }\n}\n',
+      'file constants, one shadowed, beside an error': 'let MAXV = 1\nlet X = { MAXV }\nfunc f() { let MAXV = 2; g(MAXV) }\nvar = 3\n',
+      'inheritance clauses cut short': 'class A: Base, { func m() { n() } }\nstruct S: { }\nenum E: String, { case a }\nextension KF.Builder: P where T: { func m() {} }\n',
+      'a composition the pre-parse joins, beside an error': 'struct S {\n    typealias Client = A.Client\n      & B.Client\n    let c: any P\n      & Q\n    func f() { g( }\n}\n',
+      'nothing but an error (no symbol: the parse warning)': '))) ]]] }}} (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertSwiftParity('Sources/Shape.swift', text);
+        assertSwiftParity('Sources/ShapeCRLF.swift', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // The reference's member branch takes a `selector_expression` callee, whose second named
+      // child is none: no call. The walker read the callee's text as the call's name.
+      'a call through a #selector': 'func f() {\n    #selector(fire)(x)\n}\nfunc fire() {}\n',
+      'a call through a dotted #selector, beside a static member read': 'func f() {\n    #selector(A.b)(x)\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertSwiftParity('Sources/Clean.swift', text, 'C');
+        assertSwiftParity('Sources/CleanCRLF.swift', crlf(text), 'C');
+        const broken = `${text}func z( {\n}\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertSwiftParity('Sources/Broken.swift', broken);
+        else expect(() => kernel.extractFile('Sources/Broken.swift', broken, 'swift', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertSwiftParity('Sources/OnlyErrors.swift', '))) ]]] }}} (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'Sources/OnlyErrors.swift: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertSwiftParity('Sources/ImportOnly.swift', 'import Foundation\n))) ]]] }}}\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.swift');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('swift', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('Sources/BrokenWide.swift', source, 'swift', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('grüße("ü😀"', 'grüße("ü😀")');
+      expect(clean).not.toBe(wide);
+      assertSwiftParity('Sources/CleanWide.swift', clean, 'C', 5);
+      assertSwiftParity('Sources/CleanWideCRLF.swift', crlf(clean), 'C', 5);
+    });
+  });
+
+  describe('2r. Kotlin reads its all-ASCII trees with errors natively', () => {
+    // Both arms parse the pre-parsed text (the `fun interface` blank, the receiver qualifier,
+    // the split constructor, the `when` guard rewrites): the tree's state is asked of it.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.kotlin?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertKotlinParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'kotlin';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('kotlin', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'kotlin');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'kotlin');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: an edge's metadata and a
+      // node's decorators, in full.
+      expect(viaKernel!.edges.map((e) => e.metadata), `${filePath}: edge metadata`).toEqual(viaWasm.edges.map((e) => e.metadata));
+      expect(viaKernel!.nodes.map((n) => n.decorators), `${filePath}: decorators`).toEqual(viaWasm.nodes.map((n) => n.decorators));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('Kotlin is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('kotlin')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.kt', 20], ['broken-funinterface.kt', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertKotlinParity(`src/${name}`, read(name), 'E', minNodes);
+        assertKotlinParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Kotlin's table).
+    const SHAPES: Record<string, string> = {
+      // The hook's `fun interface` recovery (the pre-parse blanks `fun` only at a line's start).
+      'a `fun interface` with arguments: an ERROR the hook names': 'fun interface I(x) { fun r() }\nfun after() {}\n',
+      'a `fun interface` mid-line in a class body': 'class A { fun interface I { fun r() } fun b() { c() } }\n',
+      'an annotated `fun interface` whose method never closes': '@A fun interface I { fun r( }\nclass B { fun c() {} }\n',
+      'an extension on a receiver named `interface`: the function is an interface': 'fun interface.foo() { g() }\nfun h() {}\n',
+      'two stray annotations before a `fun interface`': '@ @ fun interface I { fun r() }\n{ stray() }\nfun after() {}\n',
+      // `isFunInterfaceNode` on a function_declaration of a tree with an error: a `fun` and a
+      // return type the grammar reads as a type named `interface` make an interface of it.
+      'a function typed `interface` whose call never closes': 'fun f(): interface { g( }\nfun h() {}\n',
+      'a function typed `interface` in a class, its call never closing': 'class A {\n  fun f(): interface { g( }\n  fun k() { m() }\n}\n',
+      'a function typed `interface, interface`': 'fun f(): interface, interface { g() }\nfun h() {}\n',
+      'a stray token before a function typed `interface`': '$ fun f(): interface { g() }\nfun h() {}\n',
+      'a class body cut short by a function typed `interface`': 'class A {\n  fun a() { f() }\n  fun b(): interface { g(\n}\nclass C { fun d() {} }\n',
+      // Errors in class bodies and headers.
+      'a class header with a stray parenthesis': 'class A ) { fun f() { g() } }\nclass B { fun h() {} }\n',
+      'a class whose supertype call never closes': 'class A : B( { fun f() { g() } }\nclass C { fun h() {} }\n',
+      'a stray `) ;` in a class body': 'class A {\n  fun a() { f() }\n  ) ;\n  fun b() { g() }\n}\n',
+      // Receivers and names that are missing.
+      'an extension whose receiver is only a dot': 'fun .foo() { g() }\nfun Int.bar() {}\n',
+      'receivers without a type, at file level and in a class': 'fun <T> .foo() { g() }\nclass A { fun .m() { h() } }\n',
+      'a qualified receiver with an empty segment': 'fun a..b.c() { g() }\nclass W\nfun W.ext() { h() }\n',
+      // A receiver type that is only type arguments: its first `type_identifier` is a zero-width
+      // MISSING node, an empty text the reference reads as no receiver (a function, not a method).
+      'a receiver that is only type arguments: no receiver': 'fun <T><T>.foo() { g() }\nclass C { fun <T><T>.m() { h() } }\nfun k() {}\n',
+      // A nested extension without a name: an empty name, so the reference walks it as code of
+      // the enclosing function (its calls are that function's).
+      'a nested extension without a name is walked as code': 'fun o() {\n  fun A?.() { g() }\n  q()\n}\nfun k() {}\n',
+      // Value references around an error.
+      'a function whose return type is followed by an error': 'const val LIMIT = 2\nclass A {\n  fun f(): Int ) { return LIMIT }\n}\n',
+      'a return type whose type arguments never close': 'const val MAXV = 1\nfun f(): List< { return MAXV }\nfun g() {}\n',
+      // Enums, properties, object literals, calls.
+      'an enum with an empty entry': 'enum class E { A, , B; fun f() {} }\n',
+      'an enum entry whose arguments never close': 'enum class E { A(1, B { override fun f() {} }, C }\n',
+      'an enum class without a name': 'enum class { A, B }\nfun g() {}\n',
+      'a property without a name': 'val = 1\nfun g() {}\n',
+      'a class property without a name': 'class A { val : Int = f() }\n',
+      'destructuring declarations cut short': 'val (a, ) = t()\nval () = u()\nfun g() {}\n',
+      'an own-line accessor after a broken getter': 'class A {\n  val x: Int\n    get() = g(\n  fun h() {}\n}\n',
+      'properties without a value or a type': 'val x =\nval y: = 2\nfun g() {}\n',
+      'an object literal whose supertype call never closes': 'fun f() { val x = object : A.B( { override fun r() {} } }\n',
+      'an object literal without a supertype': 'fun f() { val x = object : { fun r() { g() } } }\n',
+      'calls and navigations cut short': 'fun f() { a.b.(c); Foo.bar(.baz(); x?.y?.z( }\n',
+      'infix calls without a right operand': 'fun f() { a to ; Users.id eq ; 1 shl }\n',
+      'callable references cut short': 'fun f() { run(::g, Other::h, this::k, x::; ::) }\nfun g() {}\nfun k() {}\n',
+      'annotations whose arguments never close': '@Marker( fun f() {}\n@A.B<T fun g() {}\nfun h() {}\n',
+      'assignments of function values with a side missing': 'fun f() { cb = ::g; this.cb = cb; = g; }\nfun g() {}\n',
+      // A text each pre-parse rewrite changed, with an error left in it.
+      'a split primary constructor (blanked) and an error': 'expect open class ByteString\ninternal constructor(data: ByteArray) : Comparable<ByteString> {\n  fun a(): Int\n  fun b() { c( }\n}\n',
+      'a qualified function-type receiver (blanked) and an error': 'class A { val c: (X.Y.() -> Unit)? = null; fun f() { g( } }\n',
+      'a `when` guard (rewritten) and an error': 'fun f(d: Any) {\n  when (d) {\n    is String if d.isEmpty() -> b(\n    else -> k()\n  }\n}\n',
+      'a `fun interface` (blanked) and an error': 'fun interface I { fun r( }\nfun after() {}\n',
+      'an open range and a nullable function-type receiver (rewritten) and an error': 'fun f(n: Int) { for (i in 0..<n) g(i; val k: Op?.() -> Op = { this } }\n',
+      // Nothing but errors.
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'nothing but closers': '))) ]]] }}}\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertKotlinParity('src/Shape.kt', text);
+        assertKotlinParity('src/ShapeCrlf.kt', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import and a package are symbols', () => {
+      const result = assertKotlinParity('src/OnlyErrors.kt', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.kt: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertKotlinParity('src/ImportOnly.kt', 'import a.b\n$$$ ( ( (\n').errors).toEqual([]);
+      expect(assertKotlinParity('src/PackageOnly.kt', 'package p\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a PHANTOM error (the flag, and no ERROR or MISSING node a cursor shows) is read as it stands', () => {
+      const text = 'class A {\n  fun f() { x = }\n  fun g() { h() }\n}\n';
+      for (const source of [text, crlf(text)]) {
+        // The UTF-8 tree has the flag, the UTF-16 tree (the reference's) too, and no node a cursor
+        // shows is an ERROR or a MISSING one.
+        expect(kernel.debugTree('kotlin', source, 'utf8', BUDGET_MS)[0]).toBe('E');
+        const dump = kernel.debugTree('kotlin', source, 'utf16', BUDGET_MS);
+        expect(dump[0]).toBe('E');
+        // Each line ends in the flags: named, missing, error, has-error, extra.
+        const flags = dump.trim().split('\n').slice(1).map((l) => l.slice(l.lastIndexOf(' ') + 1));
+        expect(flags.length).toBeGreaterThan(10);
+        expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e')).toEqual([]);
+        expect(wasmDump('kotlin', source)).toBe(dump);
+        const result = assertKotlinParity('src/Phantom.kt', source, 'E', 4);
+        expect(result.errors).toEqual([]);
+      }
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.kt');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('kotlin', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.kt', source, 'kotlin', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The pattern holds no line end, so a CRLF checkout (Windows) is repaired too, and a
+      // pattern that matches nothing fails here by name.
+      const clean = wide.replace('greet("ü😀"', 'greet("ü😀")');
+      expect(clean).not.toBe(wide);
+      assertKotlinParity('src/clean-wide.kt', clean, 'C', 4);
+      assertKotlinParity('src/clean-wide-crlf.kt', crlf(clean), 'C', 4);
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change: the hook's
+    // `fun interface` test holds for a function whose return type is named `interface` (the
+    // grammar takes the word as a type there), and the reference's `trim()` is JavaScript's
+    // (U+FEFF is a space, U+0085 is not). Each ASCII one is also read with an error after it.
+    const CLEAN_BEFORE: Array<[string, string]> = [
+      ['a function whose return type is named `interface` is an interface', 'fun f(): interface { g() }\nfun h() {}\n'],
+      ['the same with an expression body', 'fun f() : interface = { g() }\nfun h() {}\n'],
+      ['the same after a second `fun`', 'fun fun f(): interface { g() }\nfun h() {}\n'],
+      ['an import whose glued comment ends in a NEXT LINE', 'package p\nimport a.B // x\u0085\nfun f() { B() }\n'],
+      ['an import whose glued comment ends in a BOM', 'import a.B // x﻿\nfun f() {}\n'],
+    ];
+    for (const [shape, text] of CLEAN_BEFORE) {
+      it(`clean tree read differently before: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) assertKotlinParity('src/Clean.kt', source, 'C');
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) {
+          assertKotlinParity('src/Clean.kt', `${text}fun broken( {\n}\n`);
+          assertKotlinParity('src/Clean.kt', crlf(`${text}fun broken( {\n}\n`));
+        }
+      });
+    }
+  });
+
+  describe('2s. Scala reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertScalaParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('scala', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'scala');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'scala');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+    const tabs = (s: string): string => s.replace(/^((?: {2})+)/gm, (m) => '\t'.repeat(m.length / 2));
+
+    it('Scala is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('scala')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.scala', 25], ['broken-indent.scala', 15]] as const) {
+      it(`${name}, LF and CRLF, spaces and tabs`, () => {
+        assertScalaParity(`src/${name}`, read(name), 'E', minNodes);
+        assertScalaParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+        const tabbed = tabs(read(name));
+        expect(tabbed, `${name}: indented with tabs`).not.toBe(read(name));
+        assertScalaParity(`src/tabs-${name}`, tabbed, 'E', minNodes);
+        assertScalaParity(`src/tabs-crlf-${name}`, crlf(tabbed), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Scala's table).
+    const SHAPES: Record<string, string> = {
+      // `val = …` recovers as a MISSING `_` wildcard: the hook finds no identifier and declines.
+      'a val without a name: no hook, walked as any node': 'object O {\n  val = compute(x)\n  def f = g()\n}\n',
+      'a var without a name, in a class and at the top': 'class A {\n  var = new B(helper(1))\n}\nvar = run(cb)\ndef cb(): Unit = ()\n',
+      // `val , ]` recovers as an `identifier` holding a zero-width MISSING keyword: the name is
+      // '', `if (!name) return false`, and the initializer's call is the enclosing scope's.
+      'a val whose name is empty: no hook, its initializer walked as any node': 'object O {\n  val , ] = f(x)\n}\n',
+      'a var whose name is empty, in a class': 'class C {\n  var , ^] = g(1)\n  def g(a: Int) = a\n}\n',
+      'a val with a missing initializer (the MISSING-only tree)': 'object O { val x = }\n',
+      'a supertype that is a zero-width MISSING type': 'object O { def f = 1 }\nclass A extends\n',
+      'a class header that ends at `extends`': 'class Empty extends\nobject O { def f = new Empty }\n',
+      'a `new` without a type': 'object O {\n  def f = new\n  def g = new A(\n}\n',
+      'an import with an error in it': 'import a.{b, => }\nimport c.d(e(f))\nimport\nobject O { def h = e(1) }\n',
+      'a def without a name, in an object and at the top': 'object O {\n  def (x: Int) = g(x)\n  def k = 1\n}\ndef (y: Int): Int = h(y)\n',
+      'a def whose parameters never close, then a good one': 'class A {\n  def f(a: Int, b: = a\n  def g(): Int = f(1, 2)\n}\n',
+      'enum cases with an empty name and parameters that never close': 'enum E {\n  case A, , B\n  case C(x: Int extends E\n  case D\n}\n',
+      'an extension whose method is broken, braced and braceless': 'extension (s: String) {\n  def twice = s +\n  def thrice = s * 3\n}\nextension (i: Int)\n  def half = i /\n  def double = i * 2\n',
+      'a given with a broken body': 'given Ordering[Int] with\n  def compare(a: Int, b: Int) = a.compare(\ngiven x: Show[Int] = Show.from(_.toString\n',
+      'an annotation on a broken def': '@deprecated("x") @inline def f(a: Int = g(a\nobject O { @tailrec def h(n: Int): Int = h(n - 1) }\n',
+      'a chain on a companion factory and an instance, broken': 'object O {\n  Foo.create().bar(\n  list.map(_ + 1).filter(\n  Foo(1).baz()\n}\n',
+      'function values beside an error': 'object O {\n  def cb(): Unit = ()\n  def f = run(cb, handler _, \n  x.cb = cb\n  y = cb\n}\n',
+      'constants read by a broken method': 'object Limits {\n  val MaxSize = 3\n  val MinSize = MaxSize - 1\n  def ok(n: Int) = n < MaxSize && (\n}\n',
+      'an XML literal that never closes': 'object V {\n  def page = <div>{render()</div>\n  def render() = 1\n}\n',
+      'a match whose case never closes': 'def f(x: Any) = x match {\n  case s: String => g(s\n  case _ => h()\n}\n',
+      'a bare end marker, then a body that never closes': 'object A:\n  def f = 1\nend\nobject C:\n  def g = f(\n',
+      'a type alias without a type': 'type T =\ntype U[A] = List[A]\nobject O { type V = }\n',
+      'a package clause and a package object, broken': 'package a.b\npackage object c {\n  def f = g(\n}\npackage d {\n  class E\n',
+      'string interpolations that never close': 'object O {\n  val a = s"x ${f(1)"\n  val b = f"${g}%d\n  def h = 1\n}\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertScalaParity('src/shape.scala', text);
+        assertScalaParity('src/shape-crlf.scala', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // extractScalaReturnType's `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII.
+      'a return type with a letter outside ASCII': 'object O {\n  def f(): Café = ???\n  def g(): Größe.Typ = ???\n}\n',
+      // The #750 re-encode's inner callee drops JavaScript's `\s` (U+FEFF yes, U+0085 no), here in a comment.
+      'a BOM in a comment inside a companion chain\'s inner callee': 'object O {\n  def f = Foo/*\ufeff*/.create().bar()\n}\n',
+      'a NEXT LINE in a comment inside a companion chain\'s inner callee': 'object O {\n  def f = Foo/*\u0085*/.create().bar()\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertScalaParity('src/clean.scala', text, 'C');
+        assertScalaParity('src/clean-crlf.scala', crlf(text), 'C');
+        const broken = `${text}def z( = {\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertScalaParity('src/broken.scala', broken);
+        else expect(() => kernel.extractFile('src/broken.scala', broken, 'scala', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    // A PHANTOM tree: the root says hasError and the walk meets no ERROR and no MISSING node,
+    // because the one MISSING node is a hidden token of the external scanner (an outdent, the
+    // end of a string). The reference reads such a tree as it stands; so does the kernel.
+    const PHANTOMS: Record<string, string> = {
+      'a match type in parentheses (a MISSING outdent)': 'type T = (A match\n  case B => C,\n  D)\nobject O { def f = g(1) }\n',
+      'an interpolated string ended by an escape (a MISSING string end)': 'object O {\n  def f = f"a\\"\n  def g = h()\n}\n',
+    };
+    for (const [shape, text] of Object.entries(PHANTOMS)) {
+      it(`phantom: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) {
+          const dump = kernel.debugTree('scala', source, 'utf16', BUDGET_MS);
+          expect(dump[0], 'the root says hasError').toBe('E');
+          const flags = dump.split('\n').slice(1).filter(Boolean).map((l) => l.split(' ').pop()!);
+          expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e'), 'no ERROR and no MISSING node is walked').toEqual([]);
+          assertScalaParity('src/phantom.scala', source);
+        }
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertScalaParity('src/only_errors.scala', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only_errors.scala: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertScalaParity('src/import_only.scala', 'import a.b\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.scala');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('scala', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.scala', source, 'scala', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('hallo("ü😀"', 'hallo("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('scala', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertScalaParity('src/clean-wide.scala', clean, 'C', 5);
+      assertScalaParity('src/clean-wide-crlf.scala', crlf(clean), 'C', 5);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1743,8 +2644,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx and arkts is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin and scala is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

@@ -24,6 +24,12 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion files are read with a newer CFML parser, so code it used to stumble over is now indexed: `elseif` chains, brace-less `try`, `savecontent` and function-listener expressions, dotted struct keys and property names, `java:` and `cfml:` static calls, and word operators such as `EQV` in queries; text that ColdFusion itself prints as written, like a `#…#` in a function without `output="true"` or inside a CFML comment, is no longer mistaken for calls.
 - ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
+- PHP files with syntax errors are now read by the native engine as well, with the same results as before.
+- C# files with syntax errors are now read by the native engine as well, with the same results as before.
+- Ruby files with syntax errors are now read by the native engine as well, with the same results as before.
+- Swift files with syntax errors are now read by the native engine as well, with the same results as before.
+- Kotlin files with syntax errors are now read by the native engine as well, with the same results as before.
+- Scala files with syntax errors are now read by the native engine as well, with the same results as before.
 - Rust files with syntax errors are now read by the native engine as well, with the same results as before.
 - CFScript and CFQuery files with syntax errors are now read by the native engine as well, with the same results as before.
 - TypeScript and JavaScript files with syntax errors are now read by the native engine as well, with the same results as before.
@@ -48,6 +54,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
+- A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
 
 #### Android/AOSP fork
 
