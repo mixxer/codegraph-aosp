@@ -40,8 +40,9 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang do so,
- * and C++ for its all-ASCII files; the rest still defer.
+ * Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript
+ * and CFQuery do so, and every other language for its all-ASCII files; no
+ * language defers every such file any more.
  * Python, Java, Go, C, Objective-C and Pascal parse every file once, as UTF-16
  * only (that tree is the reference's on every text for them), so a file with
  * an error costs them one native parse, not two.
@@ -145,14 +146,28 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // R7b batch 4 (2026-07-20): parity swept 0-diff on dplyr/ggplot2/shiny +
   // AnomalyDetection + full-init dump-diffs byte-identical ×3. R error
   // incidence is ~0% (deferrals 0/0/0/1 across the gate repos — the 1 is a
-  // moustache-template pseudo-R file, both-arm): any deferral on an R sweep
-  // is a walker-bug signal, not grammar reality.
+  // moustache-template pseudo-R file, both-arm). R reads its all-ASCII
+  // files with parse errors natively too (2026-12-04), on the same UTF-16
+  // parse as C++, at parity in emission order
+  // (docs/design/kernel-error-trees.md): its scanner asks the platform about
+  // characters, so only an R file with a parse error and a character outside
+  // ASCII still defers. Real R almost never has one (on tree-sitter-r 1.2.0,
+  // 1 of shiny's 280 files, an app template, and 3 of R's own 963): the
+  // files with errors are templates and a formatter's or a parser's test
+  // inputs, so any other deferral on an R sweep is a walker-bug signal.
   'r',
   // R7b batch 4 (2026-07-20): one walker, two dialects. Parity swept 0-diff
   // on kong/lazy.nvim/lua-resty-core (lua) + lune/Fusion (luau) + full-init
-  // dump-diffs byte-identical. Lua error incidence ~0% (any deferral is a
-  // walker-bug signal); luau 1.4–7.1% both-arm grammar reality (generic type
-  // packs, default type params) — a JUMP past ~10% is the bug signal.
+  // dump-diffs byte-identical. Lua and Luau read their all-ASCII files with
+  // parse errors natively too (2026-12-04), on the same UTF-16 parse as
+  // Rust, at parity in emission order (docs/design/kernel-error-trees.md):
+  // both scanners ask the platform about characters, so only a file with a
+  // parse error and a character outside ASCII still defers. Ordinary Lua has
+  // almost no such file (kong 1 of 1,312, lazy.nvim none); Luau written in
+  // `.lua` files, as much Roblox code is, has them in most files (every
+  // annotation is an error to the Lua grammar: NevermoreEngine 1,388 of
+  // 1,814), and Luau newer than its grammar in some (lune 3 of 222, Fusion
+  // 8 of 113, Cmdr 69 of 86).
   'lua',
   'luau',
   // R7b batch 4 (2026-07-20): parity swept 0-diff on os-lib/cats + scala3
@@ -167,11 +182,13 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // parse error and a character outside ASCII still defers.
   'scala',
   // R7b batch 4 (2026-07-20): parity swept 0-diff on shelf/bloc/flutter +
-  // full-init dump-diffs byte-identical. Error incidence 3.4-20.7% both-arm
-  // grammar reality (empty object patterns — the sealed-class idiom — and
-  // unnamed `library;` dominate; flutter sits at ~21%) — sweeps use
-  // --max-deferral 0.3; the RATE, not the count, is the signal (flutter
-  // HEAD drifts).
+  // full-init dump-diffs byte-identical. Error incidence was 3.4-20.7% on
+  // grammar d4d8f3e (empty object patterns, an unnamed `library;`), which
+  // 0038280 parses. Dart reads its all-ASCII files with parse errors natively
+  // too (2026-12-04), on the same UTF-16 parse as C++, at parity in emission
+  // order (docs/design/kernel-error-trees.md): its scanner asks the platform
+  // about characters, so only a Dart file with a parse error and a character
+  // outside ASCII still defers.
   'dart',
   // Milestone 1 of the all-Rust engine (2026-11-30): parity swept 0-diff on
   // nix-darwin / home-manager / ALL of nixpkgs + full-init dump-diffs
@@ -188,13 +205,25 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (column-0 GoTo labels, `x!Key` dictionary access, unsupported `Default`
   // members) — SCrawler/PCL sweeps use --max-deferral 0.2; a deferral JUMP is
   // the bug signal. preParse (the appended final newline) rides the hoist.
+  // VB.NET reads its all-ASCII files with parse errors natively too
+  // (2026-12-04), on the same UTF-16 parse as C++, from the text its preParse
+  // wrote, at parity in emission order (docs/design/kernel-error-trees.md):
+  // its scanner asks the platform about characters, so a VB.NET file with a
+  // parse error and a character outside ASCII still defers. That is most of
+  // them in real code: Visual Studio writes a byte order mark at the start of
+  // a file, and a file with one is not all ASCII.
   'vbnet',
   // Milestone 1 (2026-11-30): parity swept 0-diff on terraform-aws-vpc /
   // terraform-google-kubernetes-engine / cloudposse terraform-aws-components
   // + terraform-aws-eks and opentofu's .tf/.tfvars/.tofu files (4,004 clean
-  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4. Error incidence is
-  // ~0% (the only deferrals are opentofu's deliberately invalid testdata,
-  // both-arm): any deferral on an ordinary module sweep is a walker-bug signal.
+  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4.
+  // Terraform reads its all-ASCII files with parse errors natively too
+  // (2026-12-04), on the same UTF-16 parse as C++, at parity in emission
+  // order (docs/design/kernel-error-trees.md): its scanner asks the platform
+  // about characters, so only a Terraform file with a parse error and a
+  // character outside ASCII still defers. Real Terraform almost never has an
+  // error (the files with one are tools' deliberately invalid test inputs),
+  // so any deferral on an ordinary module sweep is a walker-bug signal.
   'terraform',
   // Rust-port milestone 1 (2026-11-30): a dialect of the TS/JS walker (the
   // reference is TypeScript's extractor plus the ArkUI shapes). Parity swept

@@ -24,6 +24,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion files are read with a newer CFML parser, so code it used to stumble over is now indexed: `elseif` chains, brace-less `try`, `savecontent` and function-listener expressions, dotted struct keys and property names, `java:` and `cfml:` static calls, and word operators such as `EQV` in queries; text that ColdFusion itself prints as written, like a `#…#` in a function without `output="true"` or inside a CFML comment, is no longer mistaken for calls.
 - ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
+- VB.NET files with syntax errors are now read by the native engine as well, with the same results as before.
+- Terraform files with syntax errors are now read by the native engine as well, with the same results as before.
+- Dart files with syntax errors are now read by the native engine as well, with the same results as before.
+- R files with syntax errors are now read by the native engine as well, with the same results as before.
+- Lua and Luau files with syntax errors are now read by the native engine as well, with the same results as before.
 - PHP files with syntax errors are now read by the native engine as well, with the same results as before.
 - C# files with syntax errors are now read by the native engine as well, with the same results as before.
 - Ruby files with syntax errors are now read by the native engine as well, with the same results as before.
@@ -55,6 +60,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
 - A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
+- On Linux ARM, a Ruby file with an accented letter in a heredoc's end word, like `<<'é'`, a Terraform file with a heredoc whose name is longer than 127 characters, and a Swift file with a raw string written with 128 or more `#` are now read the same way as on every other platform.
+- A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
+- In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
+- Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
 
 #### Android/AOSP fork
 
