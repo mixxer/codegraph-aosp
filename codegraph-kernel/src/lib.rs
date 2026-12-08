@@ -39,12 +39,14 @@ mod docstring;
 mod ids;
 mod go;
 mod java;
+mod jstext;
 mod kotlin;
 mod langs;
 mod lua;
 mod panic_guard;
 mod parse_budget;
 mod php;
+mod preparse;
 mod rlang;
 mod ruby;
 mod rustlang;
@@ -57,6 +59,7 @@ mod python;
 mod tsjs;
 mod nix;
 mod vbnet;
+mod written;
 mod terraform;
 mod solidity;
 mod erlang;
@@ -64,6 +67,7 @@ mod objc;
 mod pascal;
 mod cobol;
 mod cfscript;
+mod doc;
 #[cfg(test)]
 mod timing;
 
@@ -106,6 +110,20 @@ pub struct ContractInfo {
     pub edge_kinds: Vec<String>,
     /// Languages this binary can extract (routing is still TS-side policy).
     pub languages: Vec<String>,
+    /// The document kinds this binary reads whole (`doc/mod.rs`, read by
+    /// `extract_document`): template formats, apart from the languages, so a
+    /// loader that knows none keeps every template file on the TypeScript path.
+    pub documents: Vec<String>,
+    /// The language ids a reference row's language byte indexes
+    /// (`buffers::REF_LANGUAGE_IDS`, from 2): checked equal to the loader's.
+    pub ref_languages: Vec<String>,
+    /// The language ids whose `preParse` hook this binary applies itself
+    /// (`preparse::PRE_PARSE`): for these the route hands
+    /// `extract_file_as_written` the file's text as written, and for any
+    /// other it applies the hook in TypeScript and hands `extract_file` the
+    /// text it wrote, as before. Absent on a binary built before the hooks,
+    /// which the route then hoists for every language.
+    pub pre_parse: Vec<String>,
 }
 
 /// Grammar identity for the grammar-source-parity gate: the wasm grammar and
@@ -128,6 +146,9 @@ pub fn contract_info() -> ContractInfo {
         node_kinds: buffers::NODE_KINDS.iter().map(|s| s.to_string()).collect(),
         edge_kinds: buffers::EDGE_KINDS.iter().map(|s| s.to_string()).collect(),
         languages: langs::LANGUAGES.iter().map(|s| s.to_string()).collect(),
+        documents: doc::DOCUMENTS.iter().map(|s| s.to_string()).collect(),
+        ref_languages: buffers::REF_LANGUAGE_IDS.iter().map(|s| s.to_string()).collect(),
+        pre_parse: preparse::PRE_PARSE.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -288,6 +309,7 @@ pub fn extract_file(
     // of its depth defers instead of asking for more memory than there is.
     // And a panic anywhere in the walk is this file's error, not the end of
     // the process (panic_guard.rs).
+    // A document (a template format) is read by `extract_document`, not here.
     let out = guarded(parse_budget_ms, content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
         "python" => python::extract(&file_path, &content),
@@ -325,6 +347,126 @@ pub fn extract_file(
     })
 }
 
+/// Extract a file from its text AS WRITTEN: the kernel applies the
+/// language's `preParse` hook itself (`preparse::apply`) and reads the text it
+/// writes, as `TreeSitterExtractor.extract` does, reading a re-export's
+/// statement from the text as written where TypeScript's hook says so
+/// (`reExportAsWritten`). Only for a language of `contract_info().pre_parse`:
+/// any other language is an error (not a `defer:`), since the kernel cannot
+/// know what that language's hook would write. `extract_file` keeps its
+/// meaning: its `content` is the text the grammar parses, a hook already
+/// applied by the caller. The same five buffers, under the same guards, the
+/// arena's budget and the parse budget set by the text the hook wrote, as
+/// `extract_file` given that text sets them; a panic in the hook is this
+/// file's error.
+#[napi]
+pub fn extract_file_as_written(
+    file_path: String,
+    content: String,
+    language: String,
+    parse_budget_ms: Option<u32>,
+) -> Result<ExtractBuffers> {
+    let prepared = panic_guard::catch(|| preparse::apply(&language, &file_path, &content)).map_err(Error::from_reason)?;
+    let text = prepared.text.as_deref().unwrap_or(&content);
+    let written = prepared.re_exports_as_written.then_some(content.as_str());
+    // A hook that changes the text's length (VB.NET, COBOL): the parse runs
+    // under the budget the reference gives the text the hook wrote, which a
+    // timeout's message names (`preparse::rewritten_budget`).
+    let parse_budget_ms = preparse::rewritten_budget(parse_budget_ms, &content, prepared.text.as_deref());
+    let out = guarded(parse_budget_ms, text.len(), || match language.as_str() {
+        "csharp" => csharp::extract(&file_path, text),
+        "kotlin" => kotlin::extract(&file_path, text),
+        // Signatures read the text as written (`signatureAsWritten`) where the hook changed it.
+        "pascal" => pascal::extract(&file_path, text, prepared.text.is_some().then_some(content.as_str())),
+        "php" => php::extract(&file_path, text),
+        "swift" => swift::extract(&file_path, text),
+        "vbnet" => vbnet::extract(&file_path, text),
+        "cobol" => cobol::extract(&file_path, text),
+        _ => tsjs::extract_with(&file_path, text, &language, written),
+    })
+    .map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
+/// Test support: `language`'s `preParse` hook alone on `text` at
+/// `file_path`, as `extract_file_as_written` applies it: the text the kernel
+/// would parse, `null` for the text as it is, or the hook's error (a
+/// `defer:`, or a language this binary applies no hook for).
+#[napi]
+pub fn debug_pre_parse(language: String, file_path: String, text: String) -> Result<Option<String>> {
+    let prepared = panic_guard::catch(|| preparse::apply(&language, &file_path, &text)).map_err(Error::from_reason)?;
+    Ok(prepared.text)
+}
+
+/// Test support: the milliseconds one application of `language`'s hook to
+/// `text` takes inside the kernel (`preparse::apply`, the conversions to and
+/// from code units included, the crossing of N-API not), the least of
+/// `repeat` runs: the speed of the hook alone.
+#[napi]
+pub fn debug_pre_parse_time(language: String, file_path: String, text: String, repeat: u32) -> Result<f64> {
+    panic_guard::catch(|| {
+        let mut best = f64::INFINITY;
+        for _ in 0..repeat.max(1) {
+            let t0 = std::time::Instant::now();
+            let out = preparse::apply(&language, &file_path, &text)?;
+            std::hint::black_box(&out.text);
+            best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(best)
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: one named function of a hook alone (`preparse::debug_step`):
+/// `name` the reference function's in snake case (`blank_flow_syntax`,
+/// `blank_export_type_star`, `blanks_export_type_star`,
+/// `blank_variance_annotations`, `has_flow_pragma`, the hints,
+/// `blank_csharp_preprocessor_directives`, `may_change`), `arg` its second
+/// argument (a path). A text as a JSON string, a test as `true` / `false`.
+/// Pascal's functions by their names too (`preparse::pascal::debug_step`).
+/// PHP, Swift, VB.NET and COBOL: `php_code_only`,
+/// `php_brace_offsets_as_brackets`, `join_swift_composition_continuations`,
+/// `composition_head` and `composition_continuation` (on one line),
+/// `ensure_trailing_newline`, `cobol_deciding_line` (and `_bytes`: the line
+/// and its indent, or null), `terminate_sql_includes`.
+#[napi]
+pub fn debug_pre_parse_step(name: String, text: String, arg: String) -> Result<String> {
+    panic_guard::catch(|| preparse::debug_step(&name, &text, &arg)).map_err(Error::from_reason)
+}
+
+/// Read a whole document (doc/mod.rs): a file of a template format, named by
+/// its kind (`contract_info().documents`), with the file's language, the tag
+/// the caller decodes the result with (`svelte` for a Svelte component; a
+/// kind and a language are two things: a Delphi form is kind `dfm` in a
+/// `pascal` file). The same five buffers as `extract_file`, under the same
+/// guards, the whole document at once: the markup scan, every part's walk and
+/// the fold. A document the kernel cannot be sure to read as the reference
+/// does is a `defer:` error, and the format's TypeScript extractor reads it.
+#[napi]
+pub fn extract_document(
+    file_path: String,
+    content: String,
+    kind: String,
+    language: String,
+    parse_budget_ms: Option<u32>,
+) -> Result<ExtractBuffers> {
+    let out = guarded(parse_budget_ms, content.len(), || doc::extract(&file_path, &content, &kind, &language))
+        .map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
 /// One extraction as `extract_file` runs it: under the panic guard, the
 /// parse deadline, the stack guard and the arena budget.
 fn guarded<T>(
@@ -333,6 +475,45 @@ fn guarded<T>(
     f: impl FnOnce() -> std::result::Result<T, String>,
 ) -> std::result::Result<T, String> {
     panic_guard::catch(|| parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(source_len, f)))
+}
+
+/// Test support: one part of a document read alone (`doc/parts.rs`), as
+/// `new TreeSitterExtractor(filePath, content, language).extract()` returns
+/// it, under `extract_file`'s guards: the same five buffers, or the `defer:`
+/// error that would defer the document holding it.
+#[napi]
+pub fn debug_part(file_path: String, content: String, language: String, parse_budget_ms: Option<u32>) -> Result<ExtractBuffers> {
+    let out = guarded(parse_budget_ms, content.len(), || doc::extract_part(&file_path, &content, &language))
+        .map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
+/// Test support: one scanner of a document's text as JSON (`doc::debug`):
+/// `op` names the function of `src/extraction/sfc-script.ts` (or a part's
+/// hook test) it ports, `arg` its second argument (for the hook test, the
+/// part's language, a newline, and the document's path).
+#[napi]
+pub fn debug_document(op: String, content: String, arg: String) -> Result<String> {
+    panic_guard::catch(|| doc::debug(&op, &content, &arg)).map_err(Error::from_reason)
+}
+
+/// Test support: a panic raised inside a document's read (after its scan,
+/// its parts and its fold have run on `content` as a Svelte component), under
+/// `extract_file`'s guards, so a test can show a document's panic is that
+/// file's error and the next file is read.
+#[napi]
+pub fn debug_document_panic(content: String, parse_budget_ms: Option<u32>) -> Result<()> {
+    guarded(parse_budget_ms, content.len(), || -> std::result::Result<(), String> {
+        doc::extract("panic.svelte", &content, "svelte", "svelte")?;
+        panic!("a panic inside a document")
+    })
+    .map_err(Error::from_reason)
 }
 
 /// Test support: a real panic (`kind` 0 to 3, see `panic_guard::provoke`)

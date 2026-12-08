@@ -1,0 +1,1538 @@
+/**
+ * The pre-parse hooks in the native kernel (docs/design/kernel-preparse.md).
+ *
+ * A language's `preParse` rewrites a file's text just before the grammar
+ * parses it. For a language the binary lists in `contractInfo().preParse`
+ * the route hands the kernel the text AS WRITTEN (`extractFileAsWritten`) and
+ * the kernel applies its own port of the hook; for any other language, and
+ * with a binary that lists none, the route applies the TypeScript hook and
+ * hands `extractFile` the text it wrote (the hoist), as before.
+ *
+ * The reference is the TypeScript hook: the kernel's hook must write the same
+ * text unit for unit (`debugPreParse`, each named function alone through
+ * `debugPreParseStep`), and the extraction with the route on must equal
+ * `CODEGRAPH_KERNEL=0` in full objects and emission order.
+ *
+ * Sections:
+ *   1. The contract and the route: the list, the default route applying the
+ *      hook in the kernel, the hoist for a language not in the list, an older
+ *      contract (no list), the kill switch, CODEGRAPH_KERNEL_LANGS, a deferred
+ *      and a timed-out file (the kernel never asked twice, the fallback reading
+ *      the reference's text), a document and its parts, a part read one by
+ *      one, a stub of the hook.
+ *   2. C#: `blankCsharpPreprocessorDirectives`, one shape each.
+ *   3. TypeScript and TSX: `blankFlowSyntax` with `hasFlowPragma`,
+ *      `blankExportTypeStar`, `blankVarianceAnnotations`, their hints, and the
+ *      re-exports read as written (`importSource`).
+ *   3k. Kotlin: `blankKotlinFunInterface`, `blankKotlinQualifiedReceivers`,
+ *      `joinKotlinSplitConstructors`, `rewriteNewerKotlinSyntax` and each of
+ *      its three rewrites alone, one shape each, in their order.
+ *   4. The hoisted call (`extractFile` given the TypeScript hook's output)
+ *      against the kernel-applied call, on every fixture and text above.
+ *   5. Pascal: `preParsePascal` and each of its functions alone (the reference
+ *      exports only the hook: its functions are read from the file as it is),
+ *      the signatures read as written.
+ *   6. PHP, Swift, VB.NET and COBOL: `phpBraceOffsetsAsBrackets` with
+ *      `phpCodeOnly`, `joinSwiftCompositionContinuations` with its two
+ *      patterns, `ensureTrailingNewline`, COBOL's free-format shift with
+ *      `terminateSqlIncludes`; each named function alone (a private one read
+ *      out of its module's source and compiled alone: the reference itself);
+ *      for the two hooks that make the text longer, every line, column and
+ *      text against the reference's, and the parse budget of the text the
+ *      hook wrote.
+ *
+ * Every line-end variant is made in memory, so no checkout can normalize it
+ * away. Skips when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1
+ * turns that into a failure (kernel-scaffold.test.ts).
+ */
+
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as path from 'path';
+import { extractFromSource } from '../src/extraction';
+import { initGrammars, loadGrammarsForLanguages, hasFlowPragma } from '../src/extraction/grammars';
+import { EXTRACTORS } from '../src/extraction/languages';
+import { blankCsharpPreprocessorDirectives } from '../src/extraction/languages/csharp';
+import {
+  blankFlowSyntax,
+  blankExportTypeStar,
+  blanksExportTypeStar,
+  blankVarianceAnnotations,
+} from '../src/extraction/languages/typescript';
+import {
+  blankKotlinFunInterface,
+  blankKotlinQualifiedReceivers,
+  joinKotlinSplitConstructors,
+  rewriteNewerKotlinSyntax,
+} from '../src/extraction/languages/kotlin';
+import {
+  getKernel,
+  tryKernelExtract,
+  tryKernelExtractRaw,
+  takeDeferredPreParse,
+  kernelDeferred,
+  kernelAppliesPreParse,
+  kernelRoutes,
+  resetKernelForTests,
+  decodeExtractBuffers,
+} from '../src/extraction/kernel';
+import type { KernelBuffers, KernelModule } from '../src/extraction/kernel/loader';
+import { META } from '../src/extraction/kernel/layout';
+import type { ExtractionResult, Language } from '../src/types';
+import { preParsePascal } from '../src/extraction/languages/pascal-preparse';
+import ts from 'typescript';
+import { joinSwiftCompositionContinuations } from '../src/extraction/languages/swift';
+import { ensureTrailingNewline } from '../src/extraction/languages/vbnet';
+
+const KERNEL_PATH = path.join(
+  __dirname,
+  '..',
+  'codegraph-kernel',
+  'prebuilds',
+  `${process.platform}-${process.arch}`,
+  'codegraph-kernel.node'
+);
+const kernelBuilt = fs.existsSync(KERNEL_PATH);
+
+const FIXTURE_DIR = path.join(__dirname, 'fixtures', 'kernel-parity');
+/** Pascal's fixtures: every construct its hook rewrites, and the walker's own. */
+const PASCAL_FIXTURES = [
+  'preparse-pascal.pas',
+  'Torture.pas',
+  'TortureMore.pas',
+  'TortureEdge.pas',
+  'TortureChains.pas',
+  'TortureOneLine.pas',
+  'TortureProgram.dpr',
+  'TortureInclude.inc',
+  'broken-shapes.pas',
+  'broken-wide.pas',
+];
+/** A fixture with LF line ends, whatever the checkout wrote. */
+const fixture = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8').replace(/\r\n/g, '\n');
+
+/** A budget no test reaches by the clock. */
+const BUDGET_MS = 60_000;
+
+/** Full objects in emission order — only the wall-clock timestamp is dropped. */
+function ordered(result: ExtractionResult): { nodes: string[]; edges: string[]; refs: string[] } {
+  return {
+    nodes: result.nodes.map(({ updatedAt: _u, ...n }) => JSON.stringify(n, Object.keys(n).sort())),
+    edges: result.edges.map((e) => JSON.stringify(e, Object.keys(e).sort())),
+    refs: result.unresolvedReferences.map((r) => JSON.stringify(r, Object.keys(r).sort())),
+  };
+}
+
+function expectSame(label: string, actual: ExtractionResult, expected: ExtractionResult): void {
+  const a = ordered(actual);
+  const e = ordered(expected);
+  expect(a.nodes, `${label}: nodes`).toEqual(e.nodes);
+  expect(a.edges, `${label}: edges`).toEqual(e.edges);
+  expect(a.refs, `${label}: refs`).toEqual(e.refs);
+  expect(JSON.stringify(actual.errors), `${label}: errors`).toBe(JSON.stringify(expected.errors));
+}
+
+/** Every line ending CRLF / a lone CR / U+2028 before each LF; a BOM first; no final newline. */
+const VARIANTS: Array<[string, (t: string) => string]> = [
+  ['as written', (t) => t],
+  ['CRLF', (t) => t.replace(/\n/g, '\r\n')],
+  ['lone CR', (t) => t.replace(/\n/g, '\r')],
+  ['U+2028 before each line feed', (t) => t.replace(/\n/g, ' \n')],
+  ['a byte order mark', (t) => '﻿' + t],
+  ['no final newline', (t) => t.replace(/\n$/, '')],
+];
+
+const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS', 'CODEGRAPH_PARSE_TIMEOUT_MS'] as const;
+let savedEnv: Record<string, string | undefined> = {};
+
+/** The reference: the engine with the kill switch on. */
+function reference(filePath: string, text: string, language: Language): ExtractionResult {
+  process.env.CODEGRAPH_KERNEL = '0';
+  try {
+    return extractFromSource(filePath, text, language);
+  } finally {
+    delete process.env.CODEGRAPH_KERNEL;
+  }
+}
+
+/** The TypeScript hook's output for `language`, or the text where it has none. */
+function hook(language: Language, filePath: string, text: string): string {
+  return EXTRACTORS[language]?.preParse?.(text, filePath) ?? text;
+}
+
+/**
+ * Every function of `pascal-preparse.ts`, read from the file as it is (the reference exports
+ * only `preParsePascal`): the file transpiled whole, with an export of each function appended,
+ * so each of Pascal's functions alone is compared with the reference's own.
+ */
+function pascalReference(): Record<string, (...args: any[]) => any> {
+  const file = path.join(__dirname, '..', 'src', 'extraction', 'languages', 'pascal-preparse.ts');
+  const src = fs.readFileSync(file, 'utf8');
+  const names = [...src.matchAll(/^(?:export )?function (\w+)/gm)].map((m) => m[1]);
+  const js = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const mod = { exports: {} as Record<string, unknown> };
+  new Function('module', 'exports', `${js}\nmodule.exports.__all = { ${names.join(', ')} };`)(mod, mod.exports);
+  const all = mod.exports.__all as Record<string, (...args: any[]) => any>;
+  expect(Object.keys(all).length, 'the functions of pascal-preparse.ts').toBeGreaterThan(30);
+  return all;
+}
+
+/** One call the route made: which entry point, and the text it handed over. */
+interface Call {
+  fn: 'extractFile' | 'extractFileAsWritten' | 'extractDocument';
+  language: string;
+  content: string;
+}
+
+/** The kernel's extract calls while `fn` runs, in order. */
+function kernelCalls<T>(fn: () => T): { value: T; calls: Call[] } {
+  const kernel = getKernel() as KernelModule;
+  const extractFile = kernel.extractFile;
+  const extractFileAsWritten = kernel.extractFileAsWritten!;
+  const extractDocument = kernel.extractDocument!;
+  const calls: Call[] = [];
+  kernel.extractFile = ((...args: Parameters<KernelModule['extractFile']>) => {
+    calls.push({ fn: 'extractFile', language: args[2], content: args[1] });
+    return extractFile.apply(kernel, args);
+  }) as KernelModule['extractFile'];
+  kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) => {
+    calls.push({ fn: 'extractFileAsWritten', language: args[2], content: args[1] });
+    return extractFileAsWritten.apply(kernel, args);
+  }) as KernelModule['extractFileAsWritten'];
+  kernel.extractDocument = ((...args: Parameters<NonNullable<KernelModule['extractDocument']>>) => {
+    calls.push({ fn: 'extractDocument', language: args[3], content: args[1] });
+    return extractDocument.apply(kernel, args);
+  }) as KernelModule['extractDocument'];
+  try {
+    return { value: fn(), calls };
+  } finally {
+    kernel.extractFile = extractFile;
+    kernel.extractFileAsWritten = extractFileAsWritten;
+    kernel.extractDocument = extractDocument;
+  }
+}
+
+/** Runs `fn` with a binary whose contract has no `preParse` list (a binary built before the hooks). */
+function withOlderContract<T>(fn: () => T): T {
+  const kernel = getKernel() as KernelModule;
+  const contractInfo = kernel.contractInfo;
+  kernel.contractInfo = () => {
+    const info = contractInfo.call(kernel);
+    delete info.preParse;
+    return info;
+  };
+  resetKernelForTests();
+  try {
+    expect(getKernel(), 'the patched binary loads').toBe(kernel);
+    return fn();
+  } finally {
+    kernel.contractInfo = contractInfo;
+    resetKernelForTests();
+  }
+}
+
+/** The kernel's hook output for a text (the text itself for "as it is"). */
+function kernelHook(language: string, filePath: string, text: string): string {
+  return getKernel()!.debugPreParse!(language, filePath, text) ?? text;
+}
+
+/** One named function of the kernel's hook, parsed from its JSON. */
+function step(name: string, text: string, arg = ''): unknown {
+  return JSON.parse(getKernel()!.debugPreParseStep!(name, text, arg));
+}
+
+/**
+ * A text read through the route with the kernel on, equal to the reference;
+ * `read` asserts the kernel read it (no deferral).
+ */
+function assertRouteParity(filePath: string, text: string, language: Language, read: boolean): void {
+  const viaKernel = tryKernelExtract(filePath, text, language);
+  if (read) expect(viaKernel, `${filePath}: the kernel reads it`).not.toBeNull();
+  const expected = reference(filePath, text, language);
+  if (viaKernel) expectSame(`${filePath} (tryKernelExtract)`, viaKernel, expected);
+  expectSame(`${filePath} (extractFromSource)`, extractFromSource(filePath, text, language), expected);
+}
+
+/** The hook's output unit for unit, the cheap test wider than "it changes", and the whole result. */
+function assertHookParity(language: Language, filePath: string, text: string, label: string): void {
+  const want = hook(language, filePath, text);
+  expect(kernelHook(language, filePath, text), `${label}: the hook's text`).toBe(want);
+  if (want !== text) expect(step('may_change', text, `${language}\n${filePath}`), `${label}: the cheap test`).toBe(true);
+}
+
+describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['typescript', 'tsx', 'javascript', 'csharp', 'c', 'cpp', 'objc', 'arkts', 'svelte', 'razor']);
+    await loadGrammarsForLanguages(['kotlin']);
+  });
+
+  beforeAll(async () => {
+    await loadGrammarsForLanguages(['php', 'swift', 'vbnet', 'cobol']);
+  });
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    for (const k of ENV_KEYS) delete process.env[k];
+    resetKernelForTests();
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  // --- 1. The contract and the route -------------------------------------------
+
+  describe('1. the contract and the route', () => {
+    const TS_TEXT = 'export interface Effect<out A, in E> { run(e: E): A; }\nexport function f() { return g(); }\n';
+    const CS_TEXT = 'public enum Kind\n{\n    A,\n#if DEBUG\n    B,\n#endif\n    C,\n}\n';
+    const KT_TEXT = 'fun interface Reply {\n    fun reply(m: String): String\n}\nfun f(n: Int) = when (n) {\n    in 0..<9 if n > 2 -> g()\n    else -> 1\n}\n';
+    const PHP_TEXT = '<?php\nfunction f($s) { return $s{0} . g(); }\n';
+    const SWIFT_TEXT = 'final class S {\n  typealias C = A.Client\n    & B.Client\n  func f() { g() }\n}\n';
+    const VB_TEXT = 'Module M\n  Sub F()\n    G()\n  End Sub\nEnd Module';
+    const COBOL_TEXT = 'IDENTIFICATION DIVISION.\nPROGRAM-ID. A.\nPROCEDURE DIVISION.\nMAIN-PARA.\n    CALL "B"\n    STOP RUN.\n';
+
+    it('the contract lists the languages whose hook the kernel applies', () => {
+      const info = getKernel()!.contractInfo();
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      // JavaScript (the next hook), ArkTS (TypeScript's hook, under its own id), C (a hook not ported) and a language with none.
+      for (const language of ['javascript', 'jsx', 'arkts', 'c', 'cpp', 'java']) {
+        expect(kernelAppliesPreParse(language), language).toBe(false);
+      }
+    });
+
+    it('the default route hands the kernel the source as written for a listed language', () => {
+      for (const [language, filePath, text] of [
+        ['typescript', 'src/a.ts', TS_TEXT],
+        ['tsx', 'src/a.tsx', TS_TEXT],
+        ['csharp', 'src/A.cs', CS_TEXT],
+        ['kotlin', 'src/A.kt', KT_TEXT],
+        ['php', 'src/a.php', PHP_TEXT],
+        ['swift', 'src/A.swift', SWIFT_TEXT],
+        ['vbnet', 'src/A.vb', VB_TEXT],
+        ['cobol', 'src/a.cob', COBOL_TEXT],
+      ] as const) {
+        expect(hook(language, filePath, text), `${language}: the hook changes the text`).not.toBe(text);
+        const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
+        expect(direct.calls, language).toEqual([{ fn: 'extractFileAsWritten', language, content: text }]);
+        expectSame(`${language} (tryKernelExtract)`, direct.value!, reference(filePath, text, language));
+        const raw = kernelCalls(() => tryKernelExtractRaw(filePath, text, language));
+        expect(raw.calls, `${language} raw`).toEqual([{ fn: 'extractFileAsWritten', language, content: text }]);
+        const decoded = decodeExtractBuffers(raw.value!.buffers as KernelBuffers, filePath, language);
+        expectSame(`${language} (tryKernelExtractRaw)`, decoded, reference(filePath, text, language));
+      }
+    });
+
+    it('a language not in the list is hoisted: the route hands extractFile the TypeScript hook\'s output', () => {
+      for (const [language, filePath, text] of [
+        ['c', 'src/torture.c', fixture('torture.c')],
+        ['arkts', 'src/a.ets', 'export interface Effect<out A, in E> { run(e: E): A; }\n'],
+      ] as const) {
+        const pre = hook(language, filePath, text);
+        expect(pre, `${language}: the hook changes the text`).not.toBe(text);
+        const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
+        expect(direct.calls.map((c) => c.fn), language).toEqual(['extractFile']);
+        expect(direct.calls[0]!.content === pre, `${language}: the hoisted text`).toBe(true);
+      }
+    });
+
+    it('a binary whose contract has no list hoists every language, and restores re-exports on the decoded path', () => {
+      const barrel = 'export type * from "./types.js";\nexport { a } from "./a.js";\n';
+      withOlderContract(() => {
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol']) expect(kernelAppliesPreParse(language), language).toBe(false);
+        for (const [language, filePath, text] of [
+          ['typescript', 'src/a.ts', TS_TEXT],
+          ['csharp', 'src/A.cs', CS_TEXT],
+          ['kotlin', 'src/A.kt', KT_TEXT],
+          ['php', 'src/a.php', PHP_TEXT],
+          ['swift', 'src/A.swift', SWIFT_TEXT],
+          ['vbnet', 'src/A.vb', VB_TEXT],
+          ['cobol', 'src/a.cob', COBOL_TEXT],
+        ] as const) {
+          const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
+          expect(direct.calls, language).toEqual([{ fn: 'extractFile', language, content: hook(language, filePath, text) }]);
+          expectSame(`${language} hoisted`, direct.value!, reference(filePath, text, language));
+        }
+        // The fast path steps aside for a file whose re-exports keep their statements as written.
+        expect(tryKernelExtractRaw('src/index.ts', barrel, 'typescript')).toBeNull();
+        const restored = tryKernelExtract('src/index.ts', barrel, 'typescript')!;
+        expect(restored.nodes.filter((n) => n.kind === 'import').map((n) => n.signature)).toEqual([
+          'export type * from "./types.js";',
+          'export { a } from "./a.js";',
+        ]);
+        expectSame('barrel hoisted', restored, reference('src/index.ts', barrel, 'typescript'));
+      });
+      // The real contract again: the fast path takes the barrel.
+      expect(kernelAppliesPreParse('typescript')).toBe(true);
+      expect(tryKernelExtractRaw('src/index.ts', barrel, 'typescript')).not.toBeNull();
+    });
+
+    it('the kill switch and CODEGRAPH_KERNEL_LANGS', () => {
+      for (const langs of [undefined, 'all']) {
+        process.env.CODEGRAPH_KERNEL = '0';
+        if (langs) process.env.CODEGRAPH_KERNEL_LANGS = langs;
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol'] as const) {
+          expect(kernelAppliesPreParse(language), language).toBe(false);
+          const direct = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, language));
+          expect(direct.value).toBeNull();
+          expect(direct.calls).toEqual([]);
+        }
+        delete process.env.CODEGRAPH_KERNEL;
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
+      }
+      process.env.CODEGRAPH_KERNEL_LANGS = 'java';
+      expect(kernelRoutes('typescript')).toBe(false);
+      const off = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, 'typescript'));
+      expect(off.value).toBeNull();
+      expect(off.calls).toEqual([]);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'typescript';
+      const on = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, 'typescript'));
+      expect(on.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
+      expect(kernelCalls(() => tryKernelExtract('src/A.cs', CS_TEXT, 'csharp')).calls).toEqual([]);
+      expect(kernelCalls(() => tryKernelExtract('src/A.kt', KT_TEXT, 'kotlin')).calls).toEqual([]);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'kotlin';
+      const kt = kernelCalls(() => tryKernelExtract('src/A.kt', KT_TEXT, 'kotlin'));
+      expect(kt.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'kotlin', content: KT_TEXT }]);
+      expectSame('kotlin by name', kt.value!, reference('src/A.kt', KT_TEXT, 'kotlin'));
+    });
+
+    it('a deferred file: the kernel is asked once, and the fallback applies the hook itself', () => {
+      // A parse error and a character outside ASCII: TypeScript and C# are on policy Ascii.
+      for (const [language, filePath, text] of [
+        ['typescript', 'src/defer.ts', 'export interface E<out A> { é: A; }\nlet x = ;\n'],
+        ['tsx', 'src/defer.tsx', 'export type * from "./é";\nlet x = ;\n'],
+        ['csharp', 'src/Defer.cs', '#if X\nclass É { void M( }\n#endif\n'],
+        ['kotlin', 'src/Defer.kt', 'fun interface É {\n    fun f(x: A.B.() -> Unit)\n}\nfun g( {\n'],
+        // PHP, Swift and VB.NET are on policy Ascii too (COBOL, on All, reads its trees with errors).
+        ['php', 'src/defer.php', '<?php\nfunction é($s) { return $s{0} +; }\n'],
+        ['swift', 'src/Defer.swift', 'struct É {\n  typealias C = A\n    & B\n  func f( {\n}\n'],
+        ['vbnet', 'src/Defer.vb', 'Module É\n  Sub F(\nEnd Module'],
+      ] as const) {
+        for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
+          const file = `${entry}/${filePath}`;
+          const first = kernelCalls(() => (entry === 'tryKernelExtract' ? tryKernelExtract : tryKernelExtractRaw)(file, text, language));
+          expect(first.value, `${language} ${entry}: deferred`).toBeNull();
+          expect(first.calls.map((c) => c.fn), `${language} ${entry}`).toEqual(['extractFileAsWritten']);
+          expect(kernelDeferred(file, text, language), `${language}: remembered`).toBe(true);
+          // No hoisted text: the fallback applies the hook on the source, as TreeSitterExtractor does.
+          expect(takeDeferredPreParse(file, text, language), `${language}: no hoisted text`).toBeNull();
+          expect(kernelCalls(() => tryKernelExtract(file, text, language)).calls, `${language}: not asked again`).toEqual([]);
+          expect(kernelCalls(() => tryKernelExtractRaw(file, text, language)).calls, `${language}: not asked again (raw)`).toEqual([]);
+          const routed = kernelCalls(() => extractFromSource(file, text, language));
+          expect(routed.calls, `${language}: the fallback`).toEqual([]);
+          expectSame(`${language} ${entry} fallback`, routed.value, reference(file, text, language));
+        }
+      }
+    });
+
+    it('a timed-out file: its result is the timeout, and the kernel is not asked again', () => {
+      const kernel = getKernel() as KernelModule;
+      const big = 'export function f<in T>() { return g(1, 2, 3); }\n'.repeat(20_000);
+      expect(() => kernel.extractFileAsWritten!('src/big.ts', big, 'typescript', 0)).toThrow(/^timeout:/);
+      // Through the route: the kernel's own call with a budget of 0.
+      const own = kernel.extractFileAsWritten!;
+      kernel.extractFileAsWritten = ((p: string, c: string, l: string) => own.call(kernel, p, c, l, 0)) as KernelModule['extractFileAsWritten'];
+      try {
+        const first = tryKernelExtract('src/big.ts', big, 'typescript');
+        expect(first!.errors.map((e) => e.code)).toEqual(['parse_error']);
+        expect(first!.errors[0]!.message).toMatch(/Parse timed out after|ran past its/);
+        const again = kernelCalls(() => tryKernelExtract('src/big.ts', big, 'typescript'));
+        expect(again.calls).toEqual([]);
+        expect(JSON.stringify(again.value!.errors)).toBe(JSON.stringify(first!.errors));
+        expect(kernelCalls(() => tryKernelExtractRaw('src/big.ts', big, 'typescript')).value).toBeNull();
+      } finally {
+        kernel.extractFileAsWritten = own;
+      }
+    });
+
+    it('a document takes its parts\' hooks inside the kernel, with any contract', () => {
+      const svelte = '<script lang="ts">\n  export type * from "./x";\n  export interface E<out A> { a: A }\n  f();\n</script>\n<p>{g()}</p>\n';
+      const razor = '@code {\n#if DEBUG\n    void M() { N(); }\n#endif\n}\n<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n';
+      const check = (): void => {
+        for (const [language, filePath, text] of [
+          ['svelte', 'src/A.svelte', svelte],
+          ['razor', 'Pages/A.razor', razor],
+        ] as const) {
+          const routed = kernelCalls(() => tryKernelExtract(filePath, text, language));
+          expect(routed.calls.map((c) => c.fn), language).toEqual(['extractDocument']);
+          expect(routed.calls[0]!.content === text, `${language}: the document as written`).toBe(true);
+          expect(routed.value, `${language}: read`).not.toBeNull();
+          expectSame(language, routed.value!, reference(filePath, text, language));
+        }
+      };
+      check();
+      withOlderContract(check);
+    });
+
+    it('a part read one by one (the Objective-C++ extractor\'s extractWithGrammar) is hoisted as before', () => {
+      const text = fixture('torture-objcpp.mm');
+      const routed = kernelCalls(() => extractFromSource('src/torture-objcpp.mm', text, 'objc'));
+      expect(routed.calls.length).toBeGreaterThan(0);
+      expect(routed.calls.every((c) => c.fn === 'extractFile'), 'no part of a .mm is a listed language').toBe(true);
+      for (const c of routed.calls) expect(c.language === 'cpp' || c.language === 'objc', c.language).toBe(true);
+      expectSame('objcpp', routed.value, reference('src/torture-objcpp.mm', text, 'objc'));
+    });
+
+    it('a stub of TypeScript\'s hook reaches the reference and the hoist, not the kernel\'s own hook', () => {
+      const extractor = EXTRACTORS.typescript!;
+      const own = extractor.preParse!;
+      const text = 'export function Alpha<in T>() { return beta(); }\n';
+      extractor.preParse = (source: string) => source.replace('Alpha', 'Omega');
+      try {
+        const viaKernel = tryKernelExtract('src/stub.ts', text, 'typescript')!;
+        expect(viaKernel.nodes.map((n) => n.name)).toContain('Alpha');
+        expect(reference('src/stub.ts', text, 'typescript').nodes.map((n) => n.name)).toContain('Omega');
+        // With an older contract the route hoists the stub's output.
+        withOlderContract(() => {
+          expect(tryKernelExtract('src/stub2.ts', text, 'typescript')!.nodes.map((n) => n.name)).toContain('Omega');
+        });
+      } finally {
+        extractor.preParse = own;
+      }
+      expectSame('stub removed', tryKernelExtract('src/stub3.ts', text, 'typescript')!, reference('src/stub3.ts', text, 'typescript'));
+    });
+
+    it('a language the kernel has no hook for is refused by extractFileAsWritten, not guessed', () => {
+      const kernel = getKernel() as KernelModule;
+      for (const language of ['javascript', 'c', 'java']) {
+        expect(() => kernel.extractFileAsWritten!('src/a.x', 'let a = 1;\n', language, BUDGET_MS), language).toThrow(/applies no pre-parse hook/);
+        expect(() => kernel.debugPreParse!(language, 'src/a.x', 'let a = 1;\n'), language).toThrow(/applies no pre-parse hook/);
+      }
+    });
+
+    it('pascal: the source as written to the kernel; an older contract hoists with the text as written; a form is a document', async () => {
+      await loadGrammarsForLanguages(['pascal']);
+      const text = 'unit U;\ninterface\nprocedure P(const [ref] A: Integer);\nimplementation\nprocedure P(const [ref] A: Integer);\nbegin\n  for var I in L do Q(I);\nend;\nend.\n';
+      expect(hook('pascal', 'src/U.pas', text), 'the hook changes the text').not.toBe(text);
+      const direct = kernelCalls(() => tryKernelExtract('src/U.pas', text, 'pascal'));
+      expect(direct.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'pascal', content: text }]);
+      // Signatures read the text as written (signatureAsWritten): the blanked attribute shows.
+      expect(direct.value!.nodes.filter((n) => n.name === 'P').map((n) => n.signature)).toContain('(const [ref] A: Integer)');
+      expectSame('pascal', direct.value!, reference('src/U.pas', text, 'pascal'));
+      const raw = kernelCalls(() => tryKernelExtractRaw('src/U.pas', text, 'pascal'));
+      expect(raw.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'pascal', content: text }]);
+      expectSame('pascal raw', decodeExtractBuffers(raw.value!.buffers as KernelBuffers, 'src/U.pas', 'pascal'), reference('src/U.pas', text, 'pascal'));
+      // An older contract: the hoist, the text as written the fifth argument.
+      withOlderContract(() => {
+        expect(kernelAppliesPreParse('pascal')).toBe(false);
+        const kernel = getKernel() as KernelModule;
+        const own = kernel.extractFile;
+        const seen: Array<[string, string | undefined]> = [];
+        kernel.extractFile = ((...args: Parameters<KernelModule['extractFile']>) => {
+          seen.push([args[1], args[4]]);
+          return own.apply(kernel, args);
+        }) as KernelModule['extractFile'];
+        try {
+          expectSame('pascal hoisted', tryKernelExtract('src/U2.pas', text, 'pascal')!, reference('src/U2.pas', text, 'pascal'));
+        } finally {
+          kernel.extractFile = own;
+        }
+        expect(seen).toEqual([[hook('pascal', 'src/U2.pas', text), text]]);
+      });
+      // The kill switch: no kernel call.
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelAppliesPreParse('pascal')).toBe(false);
+      expect(kernelCalls(() => tryKernelExtract('src/U3.pas', text, 'pascal')).calls).toEqual([]);
+      delete process.env.CODEGRAPH_KERNEL;
+      // A Delphi form is a document read as written by its reader, never given the hook.
+      const form = fixture('torture.dfm');
+      const routed = kernelCalls(() => tryKernelExtract('src/Main.dfm', form, 'pascal'));
+      expect(routed.calls.map((c) => c.fn)).toEqual(['extractDocument']);
+      expect(routed.calls[0]!.content === form, 'the form as written').toBe(true);
+    });
+  });
+
+  // --- 2. C# --------------------------------------------------------------------
+
+  describe('2. C#', () => {
+    const SHAPES: Array<[string, string]> = [
+      ['each directive', '#if A\nclass A {}\n#elif B\nclass B {}\n#else\nclass C {}\n#endif\n'],
+      ['#if in an enum', 'enum E\n{\n    A,\n#if DEBUG\n    B,\n#endif\n    C,\n}\n'],
+      ['indented', 'class A\n{\n    #if X\n    void M() { N(); }\n    #endif\n}\n'],
+      ['after a tab', 'class A\n{\n\t#if X\n\tvoid M() { N(); }\n\t# endif\n}\n'],
+      ['#ifdef, #elseif, #endregion and #region are left', '#region R\n#ifdef X\nclass A { }\n#elseif Y\n#endregion\n#pragma warning disable\n'],
+      ['a directive in a string', 'class A { string s = "\n#if X"; string v = @"\n#endif\n"; }\n'],
+      ['a directive in a comment', '/*\n#if X\n*/\nclass A { } // #endif\n'],
+      ['a directive after code on its line', 'class A { } #if X\nclass B { }\n'],
+      ['a keyword run on', '#ifX\n#if_X\n#endif2\nclass A { }\n#if(X)\n#endif\n'],
+      ['a non-breaking space before #', ' #if X\nclass A { }\n'],
+      ['a directive and a pair on its line', '#if X // 😀 é\nclass 𝒳 { void M() { N(); } }\n#endif 😀\n'],
+      ['a directive at the end, no newline', 'class A { }\n#endif'],
+      ['empty', ''],
+      ['only a #', '#'],
+    ];
+
+    for (const [name, text] of SHAPES) {
+      it(`${name}: the hook's text and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity('csharp', 'src/A.cs', t, label);
+          expect(step('blank_csharp_preprocessor_directives', t), label).toBe(blankCsharpPreprocessorDirectives(t));
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/A.cs`, t, 'csharp', /^[\x00-\x7f]*$/.test(t));
+        }
+      });
+    }
+
+    for (const name of ['preparse-directives.cs', 'Torture.cs', 'TortureFileScoped.cs', 'TortureTopLevel.cs', 'broken-shapes.cs', 'broken-wide.cs']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('csharp', `src/${name}`, t, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'csharp', false);
+        }
+      });
+    }
+
+    it('the directives fixture is read by the kernel and blanks every conditional', () => {
+      const text = fixture('preparse-directives.cs');
+      const pre = hook('csharp', 'src/x.cs', text);
+      expect(pre).not.toBe(text);
+      expect(kernelHook('csharp', 'src/x.cs', text)).toBe(pre);
+      expect(tryKernelExtract('src/preparse-directives.cs', text, 'csharp')).not.toBeNull();
+    });
+  });
+
+  // --- 3. TypeScript and TSX ------------------------------------------------------
+
+  describe('3. TypeScript and TSX', () => {
+    /** [name, path, language, text]: a `.js` path with the pragma is Flow (detectLanguage gives it tsx). */
+    const FLOW = '// @flow\n';
+    const SHAPES: Array<[string, string, Language, string]> = [
+      // blankFlowSyntax and hasFlowPragma
+      ['Flow: every rewrite', 'src/a.js', 'tsx', `${FLOW}import typeof X from './x';\nexport opaque type T = string;\ntype E = {| a: ?string, b: Array<?T> |};\ntype I = { a: number, ... };\nexport function f(x: ?T): ?T { return g({ ...x }); }\n`],
+      ['Flow: under a .jsx, .mjs and .cjs path', 'src/a.mjs', 'tsx', `${FLOW}type E = {| a: ?string |};\nexport function f() { return g(); }\n`],
+      ['Flow: the path of a TypeScript file is no Flow path', 'src/a.ts', 'typescript', `${FLOW}const a = { ...b };\nlet c: ?string;\n`],
+      ['Flow: a #! line', 'src/a.js', 'tsx', `#!/usr/bin/env node\n${FLOW}type E = {| a: ?string |};\n`],
+      ['Flow: a #! line holds the pragma', 'src/a.js', 'tsx', '#!/usr/bin/env node // @flow\ntype E = {| a: ?string |};\n'],
+      ['Flow: @noflow', 'src/a.js', 'tsx', '// @flow\n// @noflow\ntype E = {| a: ?string |};\n'],
+      ['Flow: the pragma in a block comment after a line comment', 'src/a.js', 'tsx', '// header\n/**\n * @flow strict-local\n */\ntype E = {| a: ?string |};\n'],
+      ['Flow: the pragma after code', 'src/a.js', 'tsx', 'const a = 1; // @flow\ntype E = {| a: ?string |};\n'],
+      ['Flow: @flowtype is no pragma', 'src/a.js', 'tsx', '// @flowtype\ntype E = {| a: ?string |};\n'],
+      ['Flow: the pragma past 4,096 units', 'src/a.js', 'tsx', `/*${' '.repeat(4096)}*/\n${FLOW}type E = {| a: ?string |};\n`],
+      ['Flow: the pragma cut by the 4,096 limit', 'src/a.js', 'tsx', `//${' '.repeat(4096 - 2 - 5)}@flowx\ntype E = {| a: ?string |};\n`],
+      ['Flow: a pair cut by the 4,096 limit', 'src/a.js', 'tsx', `//${' '.repeat(4096 - 2 - 6)}@flow😀\ntype E = {| a: ?string |};\n`],
+      ['Flow: import typeof over lines and wide spaces', 'src/a.js', 'tsx', `${FLOW}import\n 　typeof X from './x';\nimport typeofX from './y';\n`],
+      ['Flow: syntax in strings and comments', 'src/a.js', 'tsx', `${FLOW}const s = '{| a |} ...}';\n// x: ?y\nconst t = \`\${a}: ?b\`;\n`],
+      // blankExportTypeStar
+      ['export type * at each statement start', 'src/a.ts', 'typescript', 'export type * from "./a";\nx;export type * from "./b";\n{export type * as n from "./c"}\n}  export type*from"./d"\n/* c */export type * from "./e";\n'],
+      ['export type * not at a statement start', 'src/a.ts', 'typescript', 'x export type * from "./a";\nconst s = "export type * from \'./b\'";\n// export type * from "./c";\n'],
+      ['export type * with as, and fromx', 'src/a.ts', 'typescript', 'export type * as ns from "./a";\nexport type * fromx;\nexport type * as\n'],
+      ['export type * after a CR, U+2028 and U+2029', 'src/a.ts', 'typescript', 'a\rexport type * from "./a"; export type * from "./b"; export type * from "./c";\n'],
+      ['export type * after U+0085 and a BOM', 'src/a.ts', 'typescript', 'a\u0085export type * from "./a";\n﻿export type * from "./b";\n'],
+      ['export type * with wide spaces', 'src/a.ts', 'typescript', 'export type　* from "./a";\n'],
+      // blankVarianceAnnotations
+      ['variance in every declaration head', 'src/a.ts', 'typescript', 'interface I<out A> {}\nclass C<in T> {}\ntype S<in T> = T;\nfunction f<out T>() {}\nfunction* g<in T>() {}\nexport default class D<in out T> {}\nexport declare abstract class E<in T> {}\nasync function h<out T>() {}\n'],
+      ['variance: <in out>, const, and the last word is the name', 'src/a.ts', 'typescript', 'type A<in out> = 1;\ntype B<const in T> = T;\ntype C<out in extends T> = 1;\ntype D<in extends T> = 1;\n'],
+      ['variance: a constraint with brackets and strings', 'src/a.ts', 'typescript', 'interface I<T extends Record<string, (x: [a, b]) => {}>, in U, V = "a>,b", out W> {}\n'],
+      ['variance: a comment inside the list', 'src/a.ts', 'typescript', 'type F<in /* c */ T, out U> = 1;\ntype G<in T, // d\n out U> = 1;\n'],
+      ['variance: a list past 8,000 units', 'src/a.ts', 'typescript', `type X<${'A, '.repeat(3000)}in T> = 1;\ntype Y<${'A,'.repeat(3990)}in T, in U> = 1;\n`],
+      ['variance: prose that looks like a list', 'src/a.ts', 'typescript', '// a list (a, in turn, out of reach)\nconst s = "class A<in T>";\nf(a, in b);\nfor (const k in o) { x < in_y; }\n'],
+      ['variance: a stray closer, a ; and an arrow', 'src/a.ts', 'typescript', 'type X<T) in U> = 1;\ntype Y<T; in U> = 1;\ntype Z<T = () => 1, in U> = 1;\ntype W<A>=<in B>() => B;\n'],
+      ['variance and export type * in a TSX file', 'src/a.tsx', 'tsx', 'export type * from "./a";\nexport function C<out T>() { return <div class="in out">{f()}</div>; }\n'],
+      ['nothing to rewrite', 'src/a.ts', 'typescript', 'export function f(a: number) { return g(a); }\n'],
+      ['empty', 'src/a.ts', 'typescript', ''],
+    ];
+
+    for (const [name, filePath, language, text] of SHAPES) {
+      it(`${name}: each rewrite and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity(language, filePath, t, label);
+          // Each named function alone, on the text each gets in the composition.
+          const flowed = blankFlowSyntax(t, filePath);
+          expect(step('has_flow_pragma', t), `${label}: hasFlowPragma`).toBe(hasFlowPragma(t));
+          expect(step('blank_flow_syntax', t, filePath), `${label}: blankFlowSyntax`).toBe(flowed);
+          expect(step('blank_export_type_star', flowed), `${label}: blankExportTypeStar`).toBe(blankExportTypeStar(flowed));
+          expect(step('blanks_export_type_star', t), `${label}: blanksExportTypeStar`).toBe(blanksExportTypeStar(t));
+          const starred = blankExportTypeStar(flowed);
+          expect(step('blank_variance_annotations', starred), `${label}: blankVarianceAnnotations`).toBe(blankVarianceAnnotations(starred));
+          for (const s of [t, flowed]) {
+            expect(step('export_type_star_hint', s), `${label}: EXPORT_TYPE_STAR_HINT`).toBe(/export\s+type\s*\*/.test(s));
+            expect(step('export_type_star_hint_bytes', s), `${label}: EXPORT_TYPE_STAR_HINT on bytes`).toBe(/export\s+type\s*\*/.test(s));
+            expect(step('variance_hint', s), `${label}: VARIANCE_HINT`).toBe(/[<,]\s*(?:const\s+)?(?:in|out)\s+[A-Za-z_$]/.test(s));
+            expect(step('variance_hint_bytes', s), `${label}: VARIANCE_HINT on bytes`).toBe(/[<,]\s*(?:const\s+)?(?:in|out)\s+[A-Za-z_$]/.test(s));
+          }
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${path.basename(filePath)}`, t, language, false);
+        }
+      });
+    }
+
+    for (const [name, language] of [
+      ['preparse-rewrites.ts', 'typescript'],
+      ['preparse-flow.js', 'tsx'],
+      ['broken-shapes.ts', 'typescript'],
+      ['broken-wide.ts', 'typescript'],
+      ['broken-shapes.tsx', 'tsx'],
+      ['torture.tsx', 'tsx'],
+    ] as const) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity(language, `src/${name}`, t, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, language, false);
+        }
+      });
+    }
+
+    it('the rewrite fixtures change under the hook and are read by the kernel', () => {
+      for (const [name, language] of [['preparse-rewrites.ts', 'typescript'], ['preparse-flow.js', 'tsx']] as const) {
+        const text = fixture(name);
+        expect(hook(language, `src/${name}`, text), name).not.toBe(text);
+        expect(tryKernelExtract(`src/${name}`, text, language), name).not.toBeNull();
+      }
+    });
+
+    describe('re-exports read as written (importSource)', () => {
+      const signatures = (r: ExtractionResult): Array<[string, string | undefined]> =>
+        r.nodes.filter((n) => n.kind === 'import').map((n) => [n.name, n.signature]);
+
+      it('a file whose hook blanks `export type *`: each re-export\'s statement and module as written', () => {
+        const text = 'export type * from "./a";\nexport { b } from "./b";\nexport * as c from "./c";\nimport d from "./d";\n';
+        const r = tryKernelExtract('src/x.ts', text, 'typescript')!;
+        expect(signatures(r)).toEqual([
+          ['./a', 'export type * from "./a";'],
+          ['./b', 'export { b } from "./b";'],
+          ['./c', 'export * as c from "./c";'],
+          ['./d', 'import d from "./d";'],
+        ]);
+        expectSame('as written', r, reference('src/x.ts', text, 'typescript'));
+      });
+
+      it('a Flow file with `export type *`: the module name as written too, where Flow blanked inside it', () => {
+        const text = '// @flow\nexport type * from "./a{|b";\nexport * from "./c...,";\nimport typeof X from "./d{|e";\n';
+        const r = tryKernelExtract('src/x.js', text, 'tsx')!;
+        // The re-exports read the text as written (module, id and the `imports` reference), the import the blanked text.
+        expect(signatures(r)).toEqual([
+          ['./a{|b', 'export type * from "./a{|b";'],
+          ['./c...,', 'export * from "./c...,";'],
+          ['./d{ e', 'import        X from "./d{ e";'],
+        ]);
+        expectSame('flow as written', r, reference('src/x.js', text, 'tsx'));
+      });
+
+      it('a line feed blanked by `import\\s+typeof` before a re-export read as written', () => {
+        const text = '// @flow\nimport\ntypeof X from "./x";\nexport type * from "./a";\nexport { y } from "./y{|";\n';
+        const r = tryKernelExtract('src/x.js', text, 'tsx')!;
+        expect(signatures(r)).toEqual([
+          ['./x', 'import        X from "./x";'],
+          ['./a', 'export type * from "./a";'],
+          ['./y{|', 'export { y } from "./y{|";'],
+        ]);
+        expectSame('rows moved', r, reference('src/x.js', text, 'tsx'));
+      });
+
+      it('a file whose hook changes the text but blanks no `export type *`: re-exports read the text the hook wrote', () => {
+        // Variance alone, and Flow alone: the verdict is false.
+        const variance = 'export { a } from "./a";\nclass C<in T> {}\n';
+        expect(signatures(tryKernelExtract('src/v.ts', variance, 'typescript')!)).toEqual([['./a', 'export { a } from "./a";']]);
+        expectSame('variance', tryKernelExtract('src/v.ts', variance, 'typescript')!, reference('src/v.ts', variance, 'typescript'));
+        const flow = '// @flow\nexport { a } from "./a{|b";\n';
+        expect(signatures(tryKernelExtract('src/f.js', flow, 'tsx')!)).toEqual([['./a{ b', 'export { a } from "./a{ b";']]);
+        expectSame('flow', tryKernelExtract('src/f.js', flow, 'tsx')!, reference('src/f.js', flow, 'tsx'));
+      });
+
+      it('`export opaque type *`: blanked by Flow then by `export type *`, but the text as written blanks none', () => {
+        const text = '// @flow\nexport opaque type * from "./a{|";\n';
+        expect(blanksExportTypeStar(text)).toBe(false);
+        expect(hook('tsx', 'src/o.js', text)).toBe('// @flow\nexport             * from "./a{ ";\n');
+        const r = tryKernelExtract('src/o.js', text, 'tsx')!;
+        expect(signatures(r)).toEqual([['./a{ ', 'export             * from "./a{ ";']]);
+        expectSame('opaque', r, reference('src/o.js', text, 'tsx'));
+      });
+
+      it('a statement start the as-written text has and the Flow output does not create', () => {
+        // `{|export type *`: the Flow blank makes a statement start the text as written lacks.
+        const text = '// @flow\nconst a = {|export type * from "./a"|};\n';
+        expect(blanksExportTypeStar(text)).toBe(false);
+        expectSame('flow start', extractFromSource('src/s.js', text, 'tsx'), reference('src/s.js', text, 'tsx'));
+      });
+    });
+  });
+
+  // --- 3k. Kotlin -------------------------------------------------------------------
+
+  describe('3k. Kotlin', () => {
+    // Copies of the two patterns kotlin.ts does not export, for the three
+    // rewrites of `rewriteNewerKotlinSyntax` alone; the first test holds the
+    // copies to the source and their composition to the reference function.
+    const WHEN_GUARD_SOURCE = String.raw`/^([ \t]*!?(?:is|in)[ \t]+(?:(?!->)[^\n])*?[\w>?)\]'"])([ \t]+)if(?=[ \t(])/gm`;
+    const NULLABLE_RECEIVER_FN_SOURCE = String.raw`/([\w>])\?\.\(\)(?=\s*->)/g`;
+    const OPEN_RANGE_SOURCE = String.raw`out.replace(/\.\.</g, '.. ')`;
+    const WHEN_GUARD = /^([ \t]*!?(?:is|in)[ \t]+(?:(?!->)[^\n])*?[\w>?)\]'"])([ \t]+)if(?=[ \t(])/gm;
+    const NULLABLE_RECEIVER_FN = /([\w>])\?\.\(\)(?=\s*->)/g;
+    const whenGuards = (s: string): string =>
+      s.includes(' if') ? s.replace(WHEN_GUARD, (_m, cond: string, gap: string) => `${cond},${' '.repeat(gap.length + 1)}`) : s;
+    const openRanges = (s: string): string => (s.includes('..<') ? s.replace(/\.\.</g, '.. ') : s);
+    const nullableReceivers = (s: string): string => (s.includes('?.()') ? s.replace(NULLABLE_RECEIVER_FN, '$1.( )') : s);
+
+    /** Each named function alone, on the text it gets in the composition and on the text as written. */
+    function assertKotlinSteps(t: string, label: string): void {
+      const funs = blankKotlinFunInterface(t);
+      const receivers = blankKotlinQualifiedReceivers(funs);
+      const ctors = joinKotlinSplitConstructors(receivers);
+      const guards = whenGuards(ctors);
+      const ranges = openRanges(guards);
+      const steps: Array<[string, string, string]> = [
+        ['blank_kotlin_fun_interface', t, funs],
+        ['blank_kotlin_qualified_receivers', funs, receivers],
+        ['join_kotlin_split_constructors', receivers, ctors],
+        ['rewrite_newer_kotlin_syntax', ctors, rewriteNewerKotlinSyntax(ctors)],
+        ['rewrite_kotlin_when_guards', ctors, guards],
+        ['rewrite_kotlin_open_ranges', guards, ranges],
+        ['rewrite_kotlin_nullable_receivers', ranges, nullableReceivers(ranges)],
+        ['blank_kotlin_qualified_receivers', t, blankKotlinQualifiedReceivers(t)],
+        ['join_kotlin_split_constructors', t, joinKotlinSplitConstructors(t)],
+        ['rewrite_newer_kotlin_syntax', t, rewriteNewerKotlinSyntax(t)],
+        ['rewrite_kotlin_when_guards', t, whenGuards(t)],
+        ['rewrite_kotlin_nullable_receivers', t, nullableReceivers(t)],
+      ];
+      for (const [name, input, want] of steps) expect(step(name, input), `${label}: ${name}`).toBe(want);
+      expect(rewriteNewerKotlinSyntax(ctors), `${label}: the composition`).toBe(hook('kotlin', 'src/A.kt', t));
+      // The kernel reads an all-ASCII text as its bytes (debugPreParse); read as units it writes the same.
+      expect(step('kotlin_units', t), `${label}: the hook read as units`).toBe(hook('kotlin', 'src/A.kt', t));
+    }
+
+    it('the copies of the patterns are the reference\'s', () => {
+      const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'languages', 'kotlin.ts'), 'utf8');
+      expect(source).toContain(`const WHEN_GUARD = ${WHEN_GUARD_SOURCE};`);
+      expect(source).toContain(`const NULLABLE_RECEIVER_FN = ${NULLABLE_RECEIVER_FN_SOURCE};`);
+      expect(source).toContain(OPEN_RANGE_SOURCE);
+      expect(String(WHEN_GUARD)).toBe(WHEN_GUARD_SOURCE);
+      expect(String(NULLABLE_RECEIVER_FN)).toBe(NULLABLE_RECEIVER_FN_SOURCE);
+      for (const t of ['is A if (b) -> 1..<2\nval f: T?.() -> U\n', 'in a..<b if c ->', 'x?.() -> 1..<2', '']) {
+        expect(nullableReceivers(openRanges(whenGuards(t))), JSON.stringify(t)).toBe(rewriteNewerKotlinSyntax(t));
+      }
+    });
+
+    const SHAPES: Array<[string, string]> = [
+      // blankKotlinFunInterface
+      ['fun interface at each line start', 'fun interface A { fun f() }\n  public expect fun interface B\r\nactual\tfun  interface C\nx fun interface D\nfunInterface E\npublicfun interface F\n'],
+      ['fun interface after U+2028, U+0085, a no-break space', ' fun interface A\n\u0085fun interface B\n fun interface C\n'],
+      ['fun interface: the boundary after interface', 'fun interface_A\nfun interface$A\nfun interface1\nfun interfaceé\nfun\ninterface\n'],
+      // blankKotlinQualifiedReceivers
+      ['qualified receivers', 'fun f(a: A.B.() -> Unit, b: x.y.z.(Int) -> Unit, c: a.B<C>.D.() -> U, d: A<B.C>.D.() -> U) = 1\n'],
+      ['qualified receivers: failed starts and where the scan goes on', 'A.B.().C.()\nx.1y.z.()\nA.B<x.y.(\nA.B<C>D.E.()\nA<\r>.B.()\né.A.B.(\na.b.c.d\nA.B<C<D>>.E.()\n'],
+      ['a qualifier blank that makes a ` if`', 'is X\tif (y) -> 1\nA.iff.(z)\n'],
+      // joinKotlinSplitConstructors
+      ['a split constructor', 'class A\ninternal constructor(x: Int) : B {\n    fun f() = g()\n}\n'],
+      ['split constructors: type parameters, comments, annotations', 'class A<T<U>, V>\n// c\n  // d\n@Inject @Named("x\n)") private constructor (t: T)\nclass B\n<T>\nconstructor(\nclass C<T> x\nconstructor(\n'],
+      ['split constructors that do not match', 'subclass A\nconstructor(\nclass A\npublicconstructor(\nclass A\nconstructorX(\nclass A\n\nconstructor(\nclass A<{T}>\nconstructor(\nclass A\n@a(()) constructor(\n'],
+      ['a class inside comment lines', 'class A\n// class B\n// class C\nconstructor(x: Int)\n'],
+      ['type parameters with a lone brace', 'class A<{T>\nconstructor(\nclass B<T}>\nconstructor(\nclass C<T<{U>>\nconstructor(\nclass D<T<U}>>\nconstructor(\nclass E<T<U>>\nconstructor(x: Int)\n'],
+      ['type arguments over a line end', 'val f: A<\n>.B.() -> Unit\nval g: A<B\r>.C.D.() -> Unit\n'],
+      // rewriteNewerKotlinSyntax
+      ['when guards', 'fun f(x: Any) = when (x) {\n    is A if (a) -> 1\n    !in b..c if d -> 2\n    is X -> if (y) 3 else 4\n    is X  if y -> if (z) 5 else 6\n    is A? if (b) -> 7\n    else -> 8\n}\n'],
+      ['when guards across a lone CR', 'is A\ris B if (x) ->\ris C if (y) ->\n'],
+      ['when guards that do not match', 'is A ifx\nis A, if (\nis A->B if (\nisX if (\nx is X if (\nis X  if (\nis a -if (\nis X\tif\tb\n'],
+      ['open ranges everywhere', 'val r = 1..<n\nval s = "a..<b" // ..<\nval t = ...<\n'],
+      ['nullable receivers', 'val f: T?.() -> U\nval g: Op<B>?.()->Op<B>\nval h: T?.()\n -> U\nval i: a?.()?.() -> x\nval j: T?.()\u0085->\n'],
+      // The whole hook
+      ['a pair beside every rewrite', '😀fun interface😀 A\nA<😀>.B.()😀\nclass A😀\n@a(😀) constructor😀(\nis 😀X if (😀)\n😀..<😀\n😀T?.()😀 ->\n'],
+      ['nothing to rewrite', 'class A {\n    fun f() = g()\n}\n'],
+      ['empty', ''],
+    ];
+
+    for (const [name, text] of SHAPES) {
+      it(`${name}: each rewrite and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity('kotlin', 'src/A.kt', t, label);
+          assertKotlinSteps(t, label);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/A.kt`, t, 'kotlin', /^[\x00-\x7f]*$/.test(t));
+        }
+      });
+    }
+
+    for (const name of ['preparse-kotlin.kt', 'broken-funinterface.kt', 'broken-shapes.kt', 'broken-wide.kt', 'torture.kt', 'TortureScript.kts']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity('kotlin', `src/${name}`, t, label);
+          assertKotlinSteps(t, label);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'kotlin', false);
+        }
+      });
+    }
+
+    it('the rewrite fixture is changed by every rewrite and read by the kernel', () => {
+      const text = fixture('preparse-kotlin.kt');
+      const funs = blankKotlinFunInterface(text);
+      const receivers = blankKotlinQualifiedReceivers(funs);
+      const ctors = joinKotlinSplitConstructors(receivers);
+      expect(funs).not.toBe(text);
+      expect(receivers).not.toBe(funs);
+      expect(ctors).not.toBe(receivers);
+      expect(whenGuards(ctors)).not.toBe(ctors);
+      expect(openRanges(ctors)).not.toBe(ctors);
+      expect(nullableReceivers(ctors)).not.toBe(ctors);
+      expect(kernelHook('kotlin', 'src/preparse-kotlin.kt', text)).toBe(hook('kotlin', 'src/preparse-kotlin.kt', text));
+      expect(tryKernelExtract('src/preparse-kotlin.kt', text, 'kotlin')).not.toBeNull();
+    });
+  });
+
+  // --- 4. The hoisted call against the kernel-applied call ------------------------
+
+  describe('4. the hoisted call against the kernel-applied call', () => {
+    /** The five buffers byte for byte, but the meta's wall-clock duration. */
+    function sameBuffers(label: string, a: KernelBuffers, b: KernelBuffers): void {
+      const meta = (m: Buffer) => Buffer.concat([m.subarray(0, META.durationMs), m.subarray(META.durationMs + 8)]);
+      expect(meta(a.meta).equals(meta(b.meta)), `${label}: meta`).toBe(true);
+      for (const k of ['nodes', 'edges', 'refs', 'arena'] as const) expect(a[k].equals(b[k]), `${label}: ${k}`).toBe(true);
+    }
+
+    const TEXTS: Array<[string, Language, string]> = [
+      ['src/preparse-directives.cs', 'csharp', fixture('preparse-directives.cs')],
+      ['src/Torture.cs', 'csharp', fixture('Torture.cs')],
+      ['src/broken-shapes.cs', 'csharp', fixture('broken-shapes.cs')],
+      ['src/preparse-rewrites.ts', 'typescript', fixture('preparse-rewrites.ts')],
+      ['src/preparse-flow.js', 'tsx', fixture('preparse-flow.js')],
+      ['src/broken-shapes.ts', 'typescript', fixture('broken-shapes.ts')],
+      ['src/broken-shapes.tsx', 'tsx', fixture('broken-shapes.tsx')],
+      ['src/torture.tsx', 'tsx', fixture('torture.tsx')],
+      ['src/variance.ts', 'typescript', 'export interface E<out A, in B> { f(b: B): A; }\nclass C<in out T> { m() { n(); } }\n'],
+      ['src/flow.js', 'tsx', '// @flow\nimport typeof X from "./x";\ntype E = {| a: ?string |};\nexport function f(x: ?number) { return g(x); }\n'],
+      ['src/preparse-kotlin.kt', 'kotlin', fixture('preparse-kotlin.kt')],
+      ['src/broken-funinterface.kt', 'kotlin', fixture('broken-funinterface.kt')],
+      ['src/broken-shapes.kt', 'kotlin', fixture('broken-shapes.kt')],
+      ['src/torture.kt', 'kotlin', fixture('torture.kt')],
+      ['src/guard.kt', 'kotlin', 'fun f(x: Any, n: Int) = when (x) {\n    is String if n > 0 -> g(x)\n    else -> 0\n}\n'],
+      ['src/preparse-offsets.php', 'php', fixture('preparse-offsets.php')],
+      ['src/torture.php', 'php', fixture('torture.php')],
+      ['src/broken-shapes.php', 'php', fixture('broken-shapes.php')],
+      ['src/preparse-composition.swift', 'swift', fixture('preparse-composition.swift')],
+      ['src/torture.swift', 'swift', fixture('torture.swift')],
+      ['src/broken-shapes.swift', 'swift', fixture('broken-shapes.swift')],
+      ['src/Torture.vb', 'vbnet', fixture('Torture.vb')],
+      ['src/TortureTopLevel.vb', 'vbnet', fixture('TortureTopLevel.vb')],
+      ['src/broken-shapes.vb', 'vbnet', fixture('broken-shapes.vb')],
+      ['src/preparse-sql-includes.cbl', 'cobol', fixture('preparse-sql-includes.cbl')],
+      ['src/preparse-free-includes.cob', 'cobol', fixture('preparse-free-includes.cob')],
+      ['src/torture-free.cob', 'cobol', fixture('torture-free.cob')],
+      ['src/broken-free.cob', 'cobol', fixture('broken-free.cob')],
+      ['src/torture.cbl', 'cobol', fixture('torture.cbl')],
+    ];
+
+    it('buffers are equal on every text, but for a re-export read as written', () => {
+      const kernel = getKernel() as KernelModule;
+      for (const [filePath, language, text] of TEXTS) {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${filePath}, ${variant}`;
+          const pre = hook(language, filePath, t);
+          let hoisted: KernelBuffers | string;
+          let applied: KernelBuffers | string;
+          try {
+            hoisted = kernel.extractFile(filePath, pre, language, BUDGET_MS);
+          } catch (err) {
+            hoisted = String((err as Error).message);
+          }
+          try {
+            applied = kernel.extractFileAsWritten!(filePath, t, language, BUDGET_MS);
+          } catch (err) {
+            applied = String((err as Error).message);
+          }
+          if (typeof hoisted === 'string' || typeof applied === 'string') {
+            expect(applied, `${label}: the same deferral`).toBe(hoisted);
+            continue;
+          }
+          if (pre !== t && blanksExportTypeStar(t)) {
+            // The route restored these on the decoded path; the kernel reads them
+            // as written, and its decoded result is the reference's (no text
+            // here holds a `require`, which the route reads beside the tables).
+            expect(t.includes('require'), label).toBe(false);
+            expectSame(label, decodeExtractBuffers(applied, filePath, language), reference(filePath, t, language));
+            continue;
+          }
+          sameBuffers(label, hoisted, applied);
+        }
+      }
+    });
+
+    it('pascal: buffers are equal, the hoisted call given the text as written for its signatures', async () => {
+      await loadGrammarsForLanguages(['pascal']);
+      const kernel = getKernel() as KernelModule;
+      for (const name of PASCAL_FIXTURES) {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          const pre = hook('pascal', `src/${name}`, t);
+          let hoisted: KernelBuffers | string;
+          let applied: KernelBuffers | string;
+          try {
+            hoisted = kernel.extractFile(`src/${name}`, pre, 'pascal', BUDGET_MS, pre !== t ? t : undefined);
+          } catch (err) {
+            hoisted = String((err as Error).message);
+          }
+          try {
+            applied = kernel.extractFileAsWritten!(`src/${name}`, t, 'pascal', BUDGET_MS);
+          } catch (err) {
+            applied = String((err as Error).message);
+          }
+          if (typeof hoisted === 'string' || typeof applied === 'string') {
+            expect(applied, `${label}: the same deferral`).toBe(hoisted);
+            continue;
+          }
+          sameBuffers(label, hoisted, applied);
+        }
+      }
+    });
+  });
+
+  // --- 5. Pascal ------------------------------------------------------------------
+
+  describe('5. Pascal', () => {
+    beforeAll(async () => {
+      await loadGrammarsForLanguages(['pascal']);
+    });
+
+    const ref = pascalReference();
+    const MAY_NEED_FIXES = /\{\$|\[|\bfor\s+var\b|\bproperty\b|\brecord\b|\braise\b|\bgoto\b/i;
+    const isAscii = (t: string): boolean => /^[\x00-\x7f]*$/.test(t);
+
+    /** The hook, its first test on units and bytes, the groups, and the whole result. */
+    function assertPascal(text: string, label: string, filePath = 'src/A.pas'): void {
+      assertHookParity('pascal', filePath, text, label);
+      expect(step('pre_parse_pascal', text), `${label}: preParsePascal`).toBe(preParsePascal(text));
+      const mnf = MAY_NEED_FIXES.test(text);
+      expect(step('may_need_fixes', text), `${label}: MAY_NEED_FIXES`).toBe(mnf);
+      expect(step('may_need_fixes_bytes', text), `${label}: MAY_NEED_FIXES on bytes`).toBe(mnf);
+      expect(step('may_change', text, `pascal\n${filePath}`), `${label}: the cheap test is the first test`).toBe(mnf);
+      expect(step('conditional_groups', text), `${label}: conditionalGroups`).toEqual(ref.conditionalGroups(text));
+      assertRouteParity(filePath, text, 'pascal', isAscii(text));
+    }
+
+    /** Each function alone at every position of `text` (where it starts a call), against the reference's. */
+    function assertEachFunction(text: string, label: string): void {
+      const n = text.length;
+      const at = (re: RegExp): number[] => [...text.matchAll(re)].map((m) => m.index!);
+      for (let i = 0; i <= n; i++) {
+        const l = `${label} at ${i}`;
+        expect(step('comment_or_string_end', text, `${i}`), `${l}: commentOrStringEnd`).toBe(ref.commentOrStringEnd(text, i));
+        expect(step('token_end_before', text, `${i}`), `${l}: tokenEndBefore`).toBe(ref.tokenEndBefore(text, i));
+        expect(step('word_start_before', text, `${i}`), `${l}: wordStartBefore`).toBe(ref.wordStartBefore(text, i));
+        expect(step('semicolon_end', text, `${i},500`), `${l}: semicolonEnd`).toBe(ref.semicolonEnd(text, i, 500));
+        expect(step('semicolon_end', text, `${i},3`), `${l}: semicolonEnd, 3`).toBe(ref.semicolonEnd(text, i, 3));
+        expect(step('routine_name_end', text, `${i}`), `${l}: routineNameEnd`).toBe(ref.routineNameEnd(text, i));
+        expect(step('class_before', text, `${i}`), `${l}: classBefore`).toBe(ref.classBefore(text, i));
+        expect(step('record_end', text, `${i}`), `${l}: recordEnd`).toBe(ref.recordEnd(text, i));
+        expect(step('anonymous_record_decl_start', text, `${i}`), `${l}: anonymousRecordDeclStart`).toBe(ref.anonymousRecordDeclStart(text, i));
+        expect(step('holds_body', text, `${i},${n}`), `${l}: holdsBody`).toBe(ref.holdsBody(text, i, n));
+        expect(step('holds_block', text, `${i},${n}`), `${l}: holdsBlock`).toBe(ref.holdsBlock(text, i, n));
+        for (const bare of [0, 1]) {
+          expect(step('statements_shape', text, `${i},${n},${bare}`), `${l}: statementsShape`).toBe(ref.statementsShape(text, i, n, bare === 1));
+        }
+      }
+      for (const i of at(/\[/g)) expect(step('attribute_end', text, `${i}`), `${label}: attributeEnd at ${i}`).toBe(ref.attributeEnd(text, i));
+      for (const i of at(/\{\$/g)) expect(step('conditional_kind', text, `${i}`), `${label}: conditionalKind at ${i}`).toBe(ref.conditionalKind(text, i));
+      for (const i of at(/\(/g)) {
+        const ranges: number[] = [];
+        const next = ref.scanParameterList(text, i, ranges);
+        expect(step('scan_parameter_list', text, `${i}`), `${label}: scanParameterList at ${i}`).toEqual({ next, ranges, words: [] });
+      }
+      for (const i of at(/for/gi)) {
+        const ranges: number[] = [];
+        const next = ref.scanForInVariable(text, i + 3, ranges);
+        expect(step('scan_for_in_variable', text, `${i + 3}`), `${label}: scanForInVariable at ${i + 3}`).toEqual({ next, ranges, words: [] });
+      }
+      for (const i of at(/property/gi)) {
+        const ranges: number[] = [];
+        const next = ref.scanPropertyOverride(text, i, i + 8, ranges);
+        expect(step('scan_property_override', text, `${i},${i + 8}`), `${label}: scanPropertyOverride at ${i}`).toEqual({ next, ranges, words: [] });
+      }
+      for (const i of at(/record/gi)) {
+        const ranges: number[] = [];
+        const words: unknown[] = [];
+        const next = ref.scanAnonymousRecord(text, i, i + 6, ranges, words);
+        expect(step('scan_anonymous_record', text, `${i},${i + 6}`), `${label}: scanAnonymousRecord at ${i}`).toEqual({ next, ranges, words });
+      }
+      for (const g of ref.conditionalGroups(text) as Array<{ bounds: number[] }>) {
+        for (let b = 1; b < g.bounds.length - 1; b += 2) {
+          const [from, to] = [g.bounds[b]!, g.bounds[b + 1]!];
+          expect(step('holds_body', text, `${from},${to}`), `${label}: holdsBody ${from}`).toBe(ref.holdsBody(text, from, to));
+          expect(step('statements_shape', text, `${from},${to},1`), `${label}: statementsShape ${from}`).toBe(ref.statementsShape(text, from, to, true));
+          expect(step('statements_shape', text, `${from},${to},0`), `${label}: statementsShape ${from}`).toBe(ref.statementsShape(text, from, to, false));
+        }
+      }
+    }
+
+    const SHAPES: Array<[string, string]> = [
+      // A parameter attribute, before and after a modifier, with arguments, strings and comments.
+      ['parameter attributes', "procedure P(const [ref] A: Integer; [ref] const B: T; [X('a;b', [1])] C: T; var [Y] D; [Z{c}] E);\n"],
+      ['an attribute that is no attribute', "procedure P([A(]) B: T; [A;] C; [A) D; [ E: T);\nprocedure Q(\n  [A('x'\n  ] B: T);\n"],
+      ['a routine name before its parameters', 'procedure TFoo<T>.Bar<U>([A] X: T);\nfunction Get<T: class, constructor>([A] X: T): T;\nprocedure P<T;([A] X: T);\nprocedure TFoo.\n  Bar([A] X);\n'],
+      ['class operator and a call named Operator', 'class operator Add(const [ref] A, B: T): T;\nOperator([1, 2]);\noperator Sub([A] X: T): T;\n'],
+      ['for var ... in', 'for var lItem in AList do X;\nfor var H: THandle in Hs do Y;\nfor var I: TPair<string, TList<Integer>> in P do Z;\nfor var I := 0 to 3 do;\nfor var J: Integer := 0 to 3 do;\nfor var K: T do;\nfor var (*c*) L {d} in M do;\nfor var M: array[0..1] of T in N do;\n'],
+      ['property overrides', 'property OwnsObjects;\nproperty Cursor default crIBeam;\nclass property Color stored IsColorStored;\nCLASS  PROPERTY X;\nproperty Items[I: Integer]: T;\nproperty X: Integer;\nproperty 1;\nproperty X default (a; b);\nproperty\n'],
+      ['conditionals after a routine header', 'procedure KeyUp(var Key: Word); {$IFDEF LINUX} var Code: Byte; {$ENDIF}\nbegin end;\nfunction Get: Integer; overload; {$IFDEF HASINLINE}inline;{$ENDIF}\nfunction F: T; {$IFDEF A} begin end; {$ELSE} begin X; end; {$ENDIF}\nprocedure Q; message WM_X; {$IFDEF B} {$IFDEF C} var a: b; {$ENDIF} {$ENDIF}\nprocedure R; {$IFDEF D} procedure Inner; begin end; {$ELSE} begin end; {$ENDIF}\nprocedure S; {$IFDEF E} procedure Fwd; forward; begin end; {$ELSE} begin end; {$ENDIF}\n'],
+      ['duplicate begins', 'procedure P;\n{$IFDEF FOLDING}\nvar I: Integer;\nbegin\n  I := 0;\n{$ELSE}\nbegin\n{$ENDIF}\n  X;\nend;\n'],
+      ['a case or a try for the same end', 'procedure P;\nbegin\n{$IFDEF X86} case R of 1: ; else {$ELSE} if V = nil then begin {$ENDIF}\n  X;\nend;\n{$IFDEF FT} try {$ELSE} begin {$ENDIF} Y; end;\nend;\n'],
+      ['an assembler body beside a Pascal one', 'procedure Fast(V: Pointer);\n{$IFDEF WIN32_ASM}\nasm\n  mov eax, 1\n{$ELSE}\nbegin\n  V := nil;\n{$ENDIF}\nend;\n'],
+      ['nested conditionals at a body start', 'procedure P;\n{$IFNDEF WIN32_ASM} {$IFNDEF CPUX64} begin x; {$ELSE} begin {$ENDIF} {$ELSE} asm nop {$ENDIF}\nend;\nprocedure Q; {$IFDEF A} asm nop {$ELSE} {$IFDEF B} asm nop {$ELSE} begin {$ENDIF} {$ENDIF} end;\n'],
+      ['anonymous records', 'type T = class\n  AlgData: record case Integer of 1: (A: Integer); end;\n  Stack: array[1..32] of record First, Last: LongInt; end;\n  P: packed record X: Integer end\nend;\nconst C: record A: Integer end = (A: 1);\ntype TT = array[0..1] of packed record A: B end;\ntype N = record A: Integer; end;\nvar R: record; X: record procedure P; end;\nF(G: record A: B end);\n'],
+      ['records whose fields hold routine types', 'var\n  E: record OnIdle: procedure of object; Get: reference to function: Integer; Args: array of const; end;\n  F: record P: procedure(A: Integer); end;\n'],
+      ['re-raises', 'try X; except Log; raise; end;\nif A then raise else B;\ncase X of 1: raise end;\nraise E;\nraise\n;\nraise {c} until\n'],
+      ['labels that end a block', 'quit: end;\nL1 : until X;\n@z: end;\nX := Y: end;\nA:= end;\nLbl:\n  finally\n'],
+      ['alternative statements after a case label', 'case Op of\n  1: {$IFDEF U} begin A; end; {$ELSE} while B do Inc(N); {$ENDIF}\n  2: {$IFDEF U} Exit {$ELSE} List.Clear; {$ENDIF}\nend;\n'],
+      ['alternative statements ending in each way a statement can', "case X of\n  1: {$IFDEF U} A := P^ {$ELSE} B := Q^ {$ENDIF}\n  2: {$IFDEF V} F(1) {$ELSE} G[2] {$ENDIF};\n  3: {$IFDEF W} S := 'a' {$ELSE} N := 0 {$ENDIF}\nend;\nif A then {$IFDEF X} X and {$ELSE} Y {$ENDIF} else B;\nwhile C do {$IFDEF Y} repeat D until E {$ELSE} F {$ENDIF};\n"],
+      ['for var with a word that ends the type', 'for var I: T downto X in L do;\nfor var J: T to K in L do;\nfor var K: T begin in L do;\nfor var M: TList<T> do in L;\n'],
+      ['alternative statements after then, else and do', 'if C then {$IFDEF X} A := 1 {$ELSE} A := 2 {$ENDIF} else B;\nwhile D do {$IFDEF Y} F(1) {$ELSE} G(2); {$ENDIF}\nif E then {$IFDEF Z} if F then {$ELSE} begin {$ENDIF} H;\n'],
+      ['directives in strings and comments', "S := '{$IFDEF X}'; { {$ELSE} } (*$IFDEF Y*) // {$ENDIF}\nprocedure P; {$IFDEF A} var a: b; {$ENDIF}\n"],
+      ['keywords in every case and escaped', 'PROCEDURE P([A] X); Property X; RECORD; FOR VAR I IN L DO; RAISE; &begin: end; &property X;\n'],
+      ['the Kelvin sign and a dotted I in keywords', 'var R: PACKED record A: Integer end;\nprocedure Q; iochecK; {$IFDEF Y} var a: b; {$ENDIF}\nprocedure R; İnline; {$IFDEF Z} var c: d; {$ENDIF}\n{$İFDEF X} {$ENDIF}\n'],
+      ['characters outside the BMP beside each fix', "procedure P(const [ref😀] A😀: T; [X('😀')] B: T);\nfor var I😀: T😀 in L do;\nproperty 😀X default 😀;\n😀raise; q😀: end;\nvar R: record A😀: Integer end;\n"],
+      ['an unterminated comment, string and directive', "procedure P([A('x] B);\n{$IFDEF X\nprocedure Q; (* open\n"],
+      ['the end of the text right after a keyword', 'for var'],
+      ['the end of the text after property', 'class property'],
+      ['the end of the text after record', 'X: packed record'],
+      ['the end of the text in a directive', 'procedure P; {$IF'],
+      ['only a bracket', '['],
+      ['nothing to fix', 'unit U;\ninterface\nimplementation\nprocedure P;\nbegin\n  Q(1);\nend;\nend.\n'],
+      ['empty', ''],
+    ];
+
+    for (const [name, text] of SHAPES) {
+      it(`${name}: the hook's text, each of its functions and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertPascal(t, `${name}, ${variant}`, `src/${variant.replace(/\W/g, '')}/A.pas`);
+        }
+        assertEachFunction(text, name);
+      });
+    }
+
+    for (const name of PASCAL_FIXTURES) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) assertPascal(make(text), `${name}, ${variant}`, `src/${variant.replace(/\W/g, '')}/${name}`);
+      });
+    }
+
+    it('the shapes fixture changes under the hook, and its signatures read the text as written', () => {
+      const text = fixture('preparse-pascal.pas');
+      expect(preParsePascal(text)).not.toBe(text);
+      const r = tryKernelExtract('src/preparse-pascal.pas', text, 'pascal')!;
+      expect(r.nodes.find((n) => n.name === 'Attr')?.signature).toBe("(const [ref] AValue: Integer; [Desc('a;b')] Owner: TObject; [Weak] const Tail: string = 'x')");
+      expectSame('shapes', r, reference('src/preparse-pascal.pas', text, 'pascal'));
+    });
+
+    it('each limit, a text just under it and one just over (edges from the reference)', () => {
+      const LIMITS: Array<[string, (n: number) => string, number]> = [
+        ['MAX_ATTRIBUTE_LENGTH', (n) => `procedure P([A('${'x'.repeat(n)}')] B: T);`, 1993],
+        ['MAX_LOOP_TYPE_LENGTH', (n) => `for var I: T${'x'.repeat(n)} in L do`, 495],
+        ['MAX_OVERRIDE_LENGTH', (n) => `property X default ${'y'.repeat(n)};`, 491],
+        ['MAX_HEADER_PART_LENGTH (the header)', (n) => `procedure P(A: T) ${'x'.repeat(n)}; {$IFDEF X} var a: b; {$ENDIF}`, 498],
+        ['MAX_HEADER_PART_LENGTH (a hint)', (n) => `procedure P; inline ${'h'.repeat(n)}; {$IFDEF X} var a: b; {$ENDIF}`, 492],
+        ['MAX_RECORD_LENGTH', (n) => `F: record ${'A: B; '.repeat(n)}end;`, 3333],
+      ];
+      for (const [name, make, under] of LIMITS) {
+        const [a, b] = [make(under), make(under + 1)];
+        expect(preParsePascal(a), `${name}: under the limit the reference rewrites`).not.toBe(a);
+        expect(preParsePascal(b), `${name}: over the limit it does not`).toBe(b);
+        assertPascal(a, `${name} under`);
+        assertPascal(b, `${name} over`);
+      }
+    });
+
+    it('applyEdits alone: overlapping, nested, equal, empty and out-of-order ranges, and words', () => {
+      const text = 'abc\r\ndefgh😀ij kl';
+      const cases: Array<[number[], Array<[number, number, string]>]> = [
+        [[], [[2, 6, 'XY']]],
+        [[2, 6], [[2, 6, 'XY']]],
+        [[5, 7, 1, 3, 2, 6, 4, 4, 8, 9, 8, 8], []],
+        [[1, 4], [[3, 6, 'QQ'], [7, 8, 'LONG']]],
+        [[0, 3, 0, 3, 0, 2], [[0, 3, 'end'], [0, 3, ';']]],
+        [[8, 40], [[12, 13, 'x']]],
+        [[10, 11], []],
+        [[0, text.length], []],
+      ];
+      for (const [ranges, words] of cases) {
+        const arg = [ranges.join(','), ...words.map(([a, b, w]) => `${a},${b},${w}`)].join('\n');
+        const want = ranges.length === 0 && words.length === 0 ? text : ref.applyEdits(text, ranges, words);
+        expect(step('apply_edits', text, arg), arg).toBe(want);
+      }
+    });
+
+    it('a word compares after JavaScript\'s toLowerCase(): the Kelvin sign is k, a dotted I is no i', () => {
+      // Computed, not remembered: the units from U+0080 up whose lowercase holds an ASCII unit.
+      const lowerAscii: string[] = [];
+      for (let u = 0x80; u <= 0xffff; u++) {
+        if ([...String.fromCharCode(u).toLowerCase()].some((c) => c.charCodeAt(0) < 0x80)) lowerAscii.push(u.toString(16));
+      }
+      expect(lowerAscii).toEqual(['130', '212a']);
+      for (const t of ['var R: PACKED record A: B end;', 'procedure Q; iochecK; {$IFDEF Y} var a: b; {$ENDIF}', 'FOR VAR I IN L', 'Raise;']) {
+        expect(preParsePascal(t), t).not.toBe(t);
+        assertPascal(t, t);
+      }
+      for (const t of ['procedure R; İnline; {$IFDEF Z} var c: d; {$ENDIF}', 'var R: İ record A: B end;']) assertPascal(t, t);
+    });
+  });
+
+  // --- PHP, Swift, VB.NET and COBOL ------------------------------------------------
+
+  /**
+   * A function or a pattern a language's module keeps to itself, read out of
+   * its source and compiled alone: the reference itself, not a copy. Fails by
+   * name when the module no longer holds it.
+   */
+  function privateOf<T>(file: string, name: string): T {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'languages', file), 'utf8');
+    let text: string;
+    const at = src.indexOf(`function ${name}(`);
+    if (at >= 0) {
+      const end = /\r?\n\}\r?\n/.exec(src.slice(at));
+      if (!end) throw new Error(`${file}: no end of function ${name}`);
+      text = src.slice(at, at + end.index + end[0].length);
+    } else {
+      const m = new RegExp(`const ${name} =\\s*(/.+/[a-z]*);`).exec(src);
+      if (!m) throw new Error(`${file}: no function or pattern ${name}`);
+      text = `const ${name} = ${m[1]};`;
+    }
+    const js = ts.transpileModule(`${text}\nmodule.exports = ${name};`, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const mod: { exports: unknown } = { exports: undefined };
+    new Function('module', js)(mod);
+    return mod.exports as T;
+  }
+
+  /** Each variant of each shape: the hook's text, each named function alone, and the whole result. */
+  function eachVariant(shapes: Array<[string, string]>, check: (t: string, label: string, variant: string) => void): void {
+    for (const [name, text] of shapes) {
+      it(`${name}: the hook's text, each function alone and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) check(make(text), `${name}, ${variant}`, variant.replace(/\W/g, ''));
+      });
+    }
+  }
+
+  const ASCII = /^[\x00-\x7f]*$/;
+
+  describe('PHP', () => {
+    const phpCodeOnly = privateOf<(s: string) => string>('php.ts', 'phpCodeOnly');
+    const HEAD_200 = `<?php $a = <<<L${'x'.repeat(195)}\nbody $b{0}\nL${'x'.repeat(195)};\n$c{1};\n`;
+    const HEAD_201 = `<?php $a = <<<L${'x'.repeat(196)}\nbody $b{0}\nL${'x'.repeat(196)};\n$c{1};\n`;
+    const SHAPES: Array<[string, string]> = [
+      ['each offset form', '<?php\nfunction f($s) {\n  return $s{0} . $this->name{1} . $a->b{$i + 1} . $_x9{2};\n}\nfunction g() { return h(); }\n'],
+      ['a nested offset, and one inside a turned pair', '<?php\nfunction f($a, $b) { return $a{$b{0}} . $a{ $b{1} + $c{2} }; }\n'],
+      ['${x}, {$x} and $o->{$n} are left', '<?php\nfunction f($o, $n) { return "${x}" . "{$x}" . $o->{$n} . ${x} . $$x{0}; }\n'],
+      ['an offset with no pair', '<?php\nfunction f($s) { return $s{0; }\nfunction g($t) { return $t{1}; }\n'],
+      ['offsets in strings, comments and heredocs', "<?php\n$a = '$s{0}'; $b = \"$t{0}\"; $c = `$u{0}`;\n// $v{0}\n# $w{0}\n/* $x{0} */\n$d = <<<EOT\n$y{0}\nEOT;\n$e = <<<'N'\n$z{0}\nN;\nreturn $q{0};\n"],
+      ['inline HTML around PHP blocks', '<p>$a{0}</p><?php $b{0}; ?><p>$c{0}</p><? $d{1} ?><?= $e{2} ?>tail $f{3}'],
+      ['a #[ attribute and a # comment', '<?php\n#[A($s{0})]\nfunction f($s) { # $t{0}\n  return $s{1}; }\n'],
+      ['a comment ended by ?>', '<?php // $a{0} ?> $b{0} <?php $c{0}; # x ?> $d{0}'],
+      ['a block comment never closed', '<?php $a{0}; /* $b{0} '],
+      ['a string never closed, a backslash last', '<?php $a{0}; "$b{0}\\'],
+      ['a heredoc never closed', '<?php $a{0}; <<<EOT\n$b{0}\n'],
+      ['heredoc labels: EOT; EOT) EOTS and an indented end', '<?php\n$a = <<<EOT\n$b{0}\nEOTS\n  EOT)\n;$c{0};\n$d = <<<"E"\r\n$e{0}\nE;\n'],
+      ['a heredoc inside a heredoc', '<?php\n$a = <<<OUT\n{${<<<IN\n$x{0}\nIN}}\nOUT;\n$y{0};\n'],
+      ['an end label after a CR, U+2028 and U+2029', '<?php\n$a = <<<E\nx\rE;\n$b{0};\n$c = <<<F\ny F;\u2028F;\n$d{0};\n$e = <<<G\nz\u2029G;\n$f{0};\n'],
+      ['<<< that opens no heredoc', '<?php $a = 1 <<<2; $b{0}; <<<"L\'\n$c{0}"; <<< L x\n$d{0};\n'],
+      ['a heredoc head of 200 units', HEAD_200],
+      ['a heredoc head of 201 units', HEAD_201],
+      ['pairs and wide characters around offsets', '<?php\n// 😀 é\nfunction f($s) { return $s{0} . "😀{$s}" . $s{\'é\'}; }\n$𝒳{0};\n'],
+      ['a brace before an offset closes nothing', '<?php } } $a{ } }\n'],
+      ['nothing to rewrite', '<?php\nfunction f($s) { return $s[0]; }\n'],
+      ['only an offset', '$a{'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('php', 'src/a.php', t, label);
+      expect(step('php_code_only', t), `${label}: phpCodeOnly`).toBe(phpCodeOnly(t));
+      expect(step('php_brace_offsets_as_brackets', t), `${label}: phpBraceOffsetsAsBrackets`).toBe(hook('php', 'src/a.php', t));
+      assertRouteParity(`src/${variant}/a.php`, t, 'php', false);
+    });
+
+    for (const name of ['preparse-offsets.php', 'torture.php', 'TortureHtml.php', 'broken-shapes.php', 'broken-wide.php', 'broken-template.php']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('php', `src/${name}`, t, `${name}, ${variant}`);
+          expect(step('php_code_only', t), `${name}, ${variant}: phpCodeOnly`).toBe(phpCodeOnly(t));
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'php', false);
+        }
+      });
+    }
+
+    it('the offsets fixture changes under the hook and is read by the kernel', () => {
+      const text = fixture('preparse-offsets.php');
+      expect(hook('php', 'src/x.php', text)).not.toBe(text);
+      expect(tryKernelExtract('src/preparse-offsets.php', text, 'php')).not.toBeNull();
+      expect(tryKernelExtract('src/one.php', SHAPES[0]![1], 'php')).not.toBeNull();
+    });
+  });
+
+  describe('Swift', () => {
+    const COMPOSITION_HEAD = privateOf<RegExp>('swift.ts', 'COMPOSITION_HEAD');
+    const COMPOSITION_CONTINUATION = privateOf<RegExp>('swift.ts', 'COMPOSITION_CONTINUATION');
+    const SHAPES: Array<[string, string]> = [
+      ['a typealias continued on two lines', 'class Store {\n    typealias Client = A.Client\n      & B.Client\n      & C.Client\n    func f() { g() }\n}\n'],
+      ['let and var heads, with attributes and modifiers', 'struct S {\n  @MainActor private(set) var a: any P\n    & Q\n  @A.b(c d) @E lazy var b: R\n    & S\n  static let c: T\n    & U\n  func f() { g() }\n}\n'],
+      ['a head the pattern backtracks into', 'struct S {\n  @Alet x: A\n    & B\n  @A(x)lazy var y: C\n    & D\n  @alazy let z: E\n    & F\n}\n'],
+      ['heads that are none', 'struct S {\n  letter = a\n    & b\n  private (set) var x: A\n    & B\n  return a\n    & b\n  @A(c let x: A\n    & B\n}\n'],
+      ['each end of the line above', 'struct S {\n  var a: A>\n    & B\n  var b: A)\n    & B\n  var c: A]\n    & B\n  var d: A?\n    & B\n  var e: A!\n    & B\n  var f: a_1\n    & B\n  var g = a +\n    & B\n  var h: A // c\n    & B\n}\n'],
+      ['a top-level declaration is left', 'typealias X = A\n    & B\nlet y: C\n  & D\n'],
+      ['&&, &+ and inout & are no continuation', 'func f() {\n  let ok = a\n    && b\n  let n = x\n    &+ y\n  foo(\n    &z)\n  let m = q\n    &r\n}\n'],
+      ['the gap after & and what follows it', 'struct S {\n  let a: A\n    &\tB\n  let b: A\n    & \n  let c: A\n    & \u00a0C\n  let d: A\n    &  \t D\n}\n'],
+      ['a run whose line above was changed', 'struct S {\n  let a: A\n  & B // c\n  & C\n  let d: D\n  & E\n  & F\n  & G\n}\n'],
+      ['the first line a continuation', '  & A\n  & B\nstruct S {}\n'],
+      ['a CR, U+2028 and a no-break space in a head', 'struct S {\n  var\r\n    & B\n  let\u2028x: A\n    & B\n  var\u00a0x: A\n    & B\n  var\u0085x: A\n    & B\n}\n'],
+      ['pairs and wide characters', 'struct 𝒳 {\n  let a: 😀A\n    & 😀\n  let b: A😀\n    & B\n  let é: A\n    & B\n}\n'],
+      ['nothing to rewrite', 'struct S {\n  let a = b & c\n}\n'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('swift', 'src/A.swift', t, label);
+      expect(step('join_swift_composition_continuations', t), `${label}: joinSwiftCompositionContinuations`).toBe(joinSwiftCompositionContinuations(t));
+      for (const line of t.split('\n')) {
+        expect(step('composition_head', line), `${label}: COMPOSITION_HEAD on ${JSON.stringify(line)}`).toBe(COMPOSITION_HEAD.test(line));
+        const m = COMPOSITION_CONTINUATION.exec(line);
+        expect(step('composition_continuation', line), `${label}: COMPOSITION_CONTINUATION on ${JSON.stringify(line)}`).toEqual(m ? [m[1]!.length, m[0].length] : null);
+      }
+      assertRouteParity(`src/${variant}/A.swift`, t, 'swift', false);
+    });
+
+    for (const name of ['preparse-composition.swift', 'torture.swift', 'TortureTry.swift', 'TortureWrappedCalls.swift', 'broken-shapes.swift', 'broken-wide.swift', 'broken-ifdef.swift', 'broken-newer.swift']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('swift', `src/${name}`, t, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'swift', false);
+        }
+      });
+    }
+
+    it('the composition fixture changes under the hook and is read by the kernel', () => {
+      const text = fixture('preparse-composition.swift');
+      expect(hook('swift', 'src/x.swift', text)).not.toBe(text);
+      expect(tryKernelExtract('src/preparse-composition.swift', text, 'swift')).not.toBeNull();
+    });
+  });
+
+  describe('VB.NET', () => {
+    const SHAPES: Array<[string, string]> = [
+      ['no final newline, a declaration on the last line', 'Imports System\nModule M\n  Sub F()\n    G()\n  End Sub\nEnd Module'],
+      ['a declaration on the first line', 'Class A : End Class'],
+      ['a final CR', 'Module M\n  Sub F()\n  End Sub\nEnd Module\r'],
+      ['a final U+2028', 'Module M\nEnd Module\u2028'],
+      ['a final newline already', 'Module M\n  Sub F()\n    G()\n  End Sub\nEnd Module\n'],
+      ['characters outside the BMP on the first and the last line', 'Module 𝒳 \' 😀\n  Sub F()\n    G("😀é")\n  End Sub\nEnd Module \' 😀'],
+      ['only a comment', "' a comment"],
+      ['a parse error at the end', 'Module M\n  Sub F(\nEnd'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('vbnet', 'src/A.vb', t, label);
+      expect(step('ensure_trailing_newline', t), `${label}: ensureTrailingNewline`).toBe(ensureTrailingNewline(t));
+      assertRouteParity(`src/${variant}/A.vb`, t, 'vbnet', false);
+    });
+
+    for (const name of ['Torture.vb', 'TortureTopLevel.vb', 'broken-shapes.vb', 'broken-wide.vb']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('vbnet', `src/${name}`, t, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'vbnet', false);
+        }
+      });
+    }
+
+    it('a file with no final newline is read by the kernel, its last line and the line the hook added counted', () => {
+      for (const text of [SHAPES[0]![1], SHAPES[5]![1]]) {
+        const r = tryKernelExtract('src/Last.vb', text, 'vbnet');
+        expect(r, 'read by the kernel').not.toBeNull();
+        const file = r!.nodes.find((n) => n.kind === 'file')!;
+        expect(file.endLine).toBe(text.split('\n').length + 1);
+        expectSame('last line', r!, reference('src/Last.vb', text, 'vbnet'));
+      }
+    });
+  });
+
+  describe('COBOL', () => {
+    const terminateSqlIncludes = privateOf<(s: string) => string>('cobol.ts', 'terminateSqlIncludes');
+    const marker = privateOf<RegExp>('cobol.ts', 'marker');
+    /** The free-format test as the reference makes it: the first line the marker matches, and its indent. */
+    const decidingLine = (t: string): [number, number] | null => {
+      const lines = t.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const m = marker.exec(lines[i]!);
+        if (m) return [i, m[1]!.length];
+      }
+      return null;
+    };
+    const SHAPES: Array<[string, string]> = [
+      ['a free-format program', 'IDENTIFICATION DIVISION.\nPROGRAM-ID. FREE.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-A PIC X.\n\nPROCEDURE DIVISION.\nMAIN-PARA.\n    CALL "SUB" USING WS-A\n    STOP RUN.\n'],
+      ['a fixed-format program is not shifted', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. FIXED.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           CALL "SUB"\n           STOP RUN.\n'],
+      ['sequence numbers decide nothing', '000100 IDENTIFICATION DIVISION.\n000200 PROGRAM-ID. SEQ.\n000300 PROCEDURE DIVISION.\n000400 MAIN-PARA.\n000500     STOP RUN.\n'],
+      ['each marker, in either case and indented under 7', '\n  id\tdivision.\nPROGRAM-ID. A.\nPROCEDURE DIVISION.\nP.\n    STOP RUN.\n'],
+      ['a level number decides', ' 01 WS-A PIC X.\n 05 WS-B PIC X.\n'],
+      ['a level number with no letter after it decides nothing', '01 1\n       PROGRAM-ID. A.\n'],
+      ['PROGRAM-ID needs a boundary', 'PROGRAM-IDX\nPROGRAM-ID_\n       PROGRAM-ID. A.\n'],
+      ['letters outside ASCII are no marker', '\u212aeep\nID DIVI\u017fION.\nPROGRAM-\u0130D.\n\u0131DENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n'],
+      ['wide spaces in a marker', 'ID\u00a0DIVISION.\nPROGRAM-ID. A.\n'],
+      ['U+0085 is no space', 'ID\u0085DIVISION.\n       PROGRAM-ID. A.\n'],
+      ['lines of only a CR are shifted', 'IDENTIFICATION DIVISION.\r\n\r\nPROGRAM-ID. A.\r\n\r\r\n'],
+      ['a tab before the marker', '\tPROGRAM-ID. A.\n\tPROCEDURE DIVISION.\n'],
+      ['an indent of exactly 7 is fixed', '       PROGRAM-ID. A.\n'],
+      ['DB2 includes in a fixed-format program', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DB2.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n           EXEC SQL INCLUDE SQLCA END-EXEC\n           EXEC SQL INCLUDE B END-EXEC   \n           EXEC SQL INCLUDE C END-EXEC.\n           EXEC SQL INCLUDE D END-EXEC  .\n           exec sql include e-1 end-exec\n           EXEC SQL INCLUDE F END-EXEC\t\n       01  WS-A PIC X.\n       PROCEDURE DIVISION.\n           STOP RUN.\n'],
+      ['an include with sequence numbers', '000100     EXEC SQL INCLUDE A END-EXEC\n000200EXEC SQL INCLUDE B END-EXEC\n00030 EXEC SQL INCLUDE C END-EXEC\n'],
+      ['an include that is no match', ' EXEC SQL INCLUDE A END-EXEC\r\n EXEC SQL INCLUDE A END-EXECX\n EXEC SQL INCLUDE END-EXEC\n EXEC SQL INCLUDE X.Y END-EXEC\nEXEC SQL INCLUDE A END-EXEC\n EXEC SQL INCLUDE é END-EXEC\n'],
+      ['an include over wide spaces', ' EXEC\u00a0SQL\u2028INCLUDE\ufeffA-$#@9\rEND-EXEC\n EXEC SQL INCLUDE A END-EXEC END-EXEC \u00a0.\n'],
+      ['includes in a free-format program', 'IDENTIFICATION DIVISION.\nPROGRAM-ID. A.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n    EXEC SQL INCLUDE SQLCA END-EXEC\n    EXEC SQL INCLUDE B END-EXEC.\nPROCEDURE DIVISION.\n    STOP RUN.'],
+      ['characters outside the BMP on the first and the last line', 'PROGRAM-ID. A. *> 😀\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-A PIC X(4) VALUE "😀é".\nPROCEDURE DIVISION.\n    DISPLAY "😀" WS-A.'],
+      ['no marker at all', 'MOVE A TO B.\n'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('cobol', 'src/a.cob', t, label);
+      expect(step('cobol_deciding_line', t), `${label}: the deciding line`).toEqual(decidingLine(t));
+      expect(step('cobol_deciding_line_bytes', t), `${label}: the deciding line on bytes`).toEqual(decidingLine(t));
+      expect(step('terminate_sql_includes', t), `${label}: terminateSqlIncludes`).toBe(terminateSqlIncludes(t));
+      assertRouteParity(`src/${variant}/a.cob`, t, 'cobol', false);
+    });
+
+    for (const name of ['preparse-sql-includes.cbl', 'preparse-free-includes.cob', 'torture-free.cob', 'broken-free.cob', 'torture.cbl', 'torture-programs.cbl', 'torture-data.cpy', 'torture-proc.cpy', 'broken-shapes.cbl', 'broken-wide.cbl']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('cobol', `src/${name}`, t, `${name}, ${variant}`);
+          expect(step('terminate_sql_includes', t), `${name}, ${variant}: terminateSqlIncludes`).toBe(terminateSqlIncludes(t));
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'cobol', false);
+        }
+      });
+    }
+
+    it('fixture cobol-surrogate-cut.cbl: the hook\'s text (its signature cut through a pair is stored as U+FFFD, kernel-cobol-parity.test.ts)', () => {
+      const text = fixture('cobol-surrogate-cut.cbl');
+      for (const [variant, make] of VARIANTS) {
+        const t = make(text);
+        assertHookParity('cobol', 'src/cobol-surrogate-cut.cbl', t, `cobol-surrogate-cut.cbl, ${variant}`);
+        expect(step('terminate_sql_includes', t), variant).toBe(terminateSqlIncludes(t));
+      }
+    });
+
+    it('the include and free-format fixtures change under the hook and are read by the kernel, every line and column the reference\'s', () => {
+      for (const name of ['preparse-sql-includes.cbl', 'preparse-free-includes.cob']) {
+        const text = fixture(name);
+        expect(hook('cobol', `src/${name}`, text), name).not.toBe(text);
+        const r = tryKernelExtract(`src/${name}`, text, 'cobol');
+        expect(r, name).not.toBeNull();
+        expectSame(name, r!, reference(`src/${name}`, text, 'cobol'));
+      }
+      // A free-format file: every column is the reference's, seven on from the text as written.
+      const free = SHAPES[18]![1];
+      const r = tryKernelExtract('src/wide.cob', free, 'cobol');
+      expect(r, 'read by the kernel').not.toBeNull();
+      expectSame('outside the BMP', r!, reference('src/wide.cob', free, 'cobol'));
+    });
+  });
+
+  describe('the parse budget of a text a hook made longer (VB.NET, COBOL)', () => {
+    /** A VB.NET module of exactly `n` units with no final newline. */
+    const vbOfLength = (n: number): string => {
+      const head = 'Module M\n  Sub F()\n    G()\n  End Sub\nEnd Module\n';
+      const body = "' padding\n".repeat(Math.floor((n - head.length - 2) / 10));
+      const t = head + body + "'";
+      return t + 'x'.repeat(n - t.length);
+    };
+    /** A free-format COBOL program of exactly `n` units; its shift adds 7 units per non-empty line. */
+    const cobolOfLength = (n: number, indent = ''): string => {
+      const head = `${indent}IDENTIFICATION DIVISION.\n${indent}PROGRAM-ID. BIG.\n${indent}PROCEDURE DIVISION.\n${indent}MAIN-PARA.\n${indent}    STOP RUN.\n`;
+      const body = `${indent}*> padding padding\n`.repeat(Math.floor((n - head.length - 40) / (19 + indent.length)));
+      const t = head + body + `${indent}*> `;
+      return t + 'x'.repeat(n - t.length);
+    };
+
+    it('the kernel parses under the budget of the text the hook wrote: the step crossed, and not', () => {
+      const kernel = getKernel() as KernelModule;
+      const vb = vbOfLength(99_999);
+      expect(vb.length).toBe(99_999);
+      expect(hook('vbnet', 'src/A.vb', vb).length).toBe(100_000);
+      // A budget of 0 for the text as written: the text the hook wrote is one step on, 10,000 ms.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', vb, 'vbnet', 0)).not.toThrow();
+      // One unit shorter: the hook's text is under the step, the budget stays 0, and the parse is cancelled.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', vb.slice(1), 'vbnet', 0)).toThrow(/^timeout: the parse ran past its 0ms budget/);
+      // A final newline already: nothing changes, the budget stays.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', `${vb}\n`, 'vbnet', 0)).toThrow(/^timeout: the parse ran past its 0ms budget/);
+      // A budget at the cap stays the cap; one under it is moved by the step, to the cap at most.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', vb, 'vbnet', 20_000)).not.toThrow();
+
+      const free = cobolOfLength(99_000);
+      const shifted = hook('cobol', 'src/a.cob', free);
+      expect(free.length).toBe(99_000);
+      expect(shifted.length).toBeGreaterThan(100_000);
+      expect(() => kernel.extractFileAsWritten!('src/a.cob', free, 'cobol', 0)).not.toThrow();
+      // Fixed-format (indented 7): the hook changes nothing, the budget stays 0.
+      const fixed = cobolOfLength(99_000, '       ');
+      expect(hook('cobol', 'src/a.cob', fixed)).toBe(fixed);
+      expect(() => kernel.extractFileAsWritten!('src/a.cob', fixed, 'cobol', 0)).toThrow(/^timeout: the parse ran past its 0ms budget/);
+    });
+
+    it('through the route, with a base budget of 0: the result is the reference\'s, which parses under one step more', () => {
+      process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '0.5'; // floored: a base of 0 ms
+      for (const [filePath, text, language] of [
+        ['src/A.vb', vbOfLength(99_999), 'vbnet'],
+        ['src/a.cob', cobolOfLength(99_000), 'cobol'],
+      ] as const) {
+        const routed = kernelCalls(() => tryKernelExtract(filePath, text, language));
+        expect(routed.calls.map((c) => c.fn), language).toEqual(['extractFileAsWritten']);
+        expect(routed.value, `${language}: read`).not.toBeNull();
+        expect(routed.value!.errors.filter((e) => /timed out/.test(e.message)), language).toEqual([]);
+        expectSame(language, routed.value!, reference(filePath, text, language));
+      }
+    });
+
+    it("a timeout's result names the budget the kernel parsed under, and the memo keeps it", () => {
+      const kernel = getKernel() as KernelModule;
+      const own = kernel.extractFileAsWritten!;
+      process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '0.5';
+      kernel.extractFileAsWritten = (() => {
+        throw new Error('timeout: the parse ran past its 10000ms budget');
+      }) as KernelModule['extractFileAsWritten'];
+      try {
+        const text = vbOfLength(99_999);
+        const first = tryKernelExtract('src/T.vb', text, 'vbnet')!;
+        expect(first.errors.map((e) => e.message)).toEqual(['Parse timed out after 10000ms']);
+        const again = kernelCalls(() => tryKernelExtract('src/T.vb', text, 'vbnet'));
+        expect(again.calls).toEqual([]);
+        expect(JSON.stringify(again.value!.errors)).toBe(JSON.stringify(first.errors));
+        expect(tryKernelExtractRaw('src/T2.vb', text, 'vbnet')).toBeNull();
+        expect(tryKernelExtract('src/T2.vb', text, 'vbnet')!.errors.map((e) => e.message)).toEqual(['Parse timed out after 10000ms']);
+      } finally {
+        kernel.extractFileAsWritten = own;
+      }
+      // A hoisted file (an older contract) names the route's own budget, whatever the message says.
+      withOlderContract(() => {
+        const hoisted = kernel.extractFile;
+        kernel.extractFile = (() => {
+          throw new Error('timeout: the parse ran past its 10000ms budget');
+        }) as KernelModule['extractFile'];
+        try {
+          expect(tryKernelExtract('src/T3.vb', vbOfLength(99_999), 'vbnet')!.errors.map((e) => e.message)).toEqual(['Parse timed out after 10000ms']);
+          expect(tryKernelExtract('src/T4.vb', vbOfLength(99_998), 'vbnet')!.errors.map((e) => e.message)).toEqual(['Parse timed out after 0ms']);
+        } finally {
+          kernel.extractFile = hoisted;
+        }
+      });
+    });
+  });
+});

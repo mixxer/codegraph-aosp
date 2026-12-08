@@ -26,7 +26,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createRequire } from 'module';
 import { NODE_KINDS, EDGE_KINDS } from '../../types';
-import { KERNEL_ABI_VERSION } from './layout';
+import { KERNEL_ABI_VERSION, REF_LANGUAGE_IDS } from './layout';
 
 /** Raw buffer tables for one file — see layout.ts for the byte layout. */
 export interface KernelBuffers {
@@ -43,6 +43,23 @@ export interface KernelContractInfo {
   nodeKinds: string[];
   edgeKinds: string[];
   languages: string[];
+  /**
+   * The document kinds the binary reads whole (`extractDocument`): template
+   * formats (`svelte`). Apart from `languages`; absent on a binary that
+   * reads none, which then leaves every template file to the TypeScript
+   * extractor.
+   */
+  documents?: string[];
+  /** The language ids a reference row's language byte names (layout.ts REF_LANGUAGE_IDS). */
+  refLanguages: string[];
+  /**
+   * The language ids whose `preParse` hook the binary applies itself
+   * (`extractFileAsWritten`): the route hands it the file's text as written
+   * for these, and applies the hook in TypeScript for any other (the hoist).
+   * Absent on a binary built before the hooks, which the route then hoists
+   * for every language.
+   */
+  preParse?: string[];
 }
 
 export interface KernelGrammarInfo {
@@ -99,6 +116,31 @@ export interface KernelModule {
     parseBudgetMs?: number,
     sourceAsWritten?: string
   ): KernelBuffers;
+  /**
+   * A file from its text AS WRITTEN, for a language of
+   * `contractInfo().preParse`: the kernel applies the language's `preParse`
+   * hook itself and reads the text it writes, as TreeSitterExtractor does
+   * (a re-export's statement read from the text as written where
+   * TypeScript's hook says so). The same five buffers as extractFile; a
+   * language the binary applies no hook for is an error. Absent on a binary
+   * built before the hooks.
+   */
+  extractFileAsWritten?(filePath: string, content: string, language: string, parseBudgetMs?: number): KernelBuffers;
+  /**
+   * A whole document: a file of a template format, by its kind (one of
+   * `contractInfo().documents`) and the file's language, the tag the result
+   * is decoded with (a Svelte component: kind `svelte`, language `svelte`).
+   * The same five buffers as extractFile, under the same guards; a `defer:`
+   * error leaves the file to the format's TypeScript extractor. Absent on a
+   * binary that reads no document.
+   */
+  extractDocument?(
+    filePath: string,
+    content: string,
+    kind: string,
+    language: string,
+    parseBudgetMs?: number
+  ): KernelBuffers;
   contractInfo(): KernelContractInfo;
   grammarInfo(language: string): KernelGrammarInfo | null;
   /** Batched cFnPtr extraction sweep (task #5 step 2). OPTIONAL: absent on
@@ -124,6 +166,51 @@ export interface KernelModule {
   debugSetFirstParse?(language: string, first?: string): string;
   /** Test support: a language's first parse on the calling thread ('utf8', 'utf16'). */
   debugFirstParse?(language: string): string;
+  /**
+   * Test support: one part of a document read alone, as `new
+   * TreeSitterExtractor(filePath, content, language).extract()` returns it,
+   * under extractFile's guards; throws the `defer:` that would defer the
+   * document holding it.
+   */
+  debugPart?(filePath: string, content: string, language: string, parseBudgetMs?: number): KernelBuffers;
+  /**
+   * Test support: one scanner of a document's text, as JSON: `op` names the
+   * function of sfc-script.ts it ports (`markupElements`, `elementLineRanges`,
+   * `scriptElements`, `scriptOrStyleElements`, `blockLineRanges`,
+   * `isJavaScriptBlock`, `scriptLanguage`, `astroFrontmatterEnd`, `basename`)
+   * or a part's hook (`preParseHook`, `commonJsRequireRefs`), `arg` its
+   * second argument.
+   */
+  debugDocument?(op: string, content: string, arg: string): string;
+  /**
+   * Test support: reads `content` as a Svelte document under extractFile's
+   * guards and then panics inside them; throws `kernel panic: …`.
+   */
+  debugDocumentPanic?(content: string, parseBudgetMs?: number): void;
+  /**
+   * Test support: a language's `preParse` hook alone, as
+   * extractFileAsWritten applies it: the text the kernel would parse, null
+   * for the text as it is; throws the hook's `defer:` or, for a language
+   * the binary applies no hook for, an error.
+   */
+  debugPreParse?(language: string, filePath: string, text: string): string | null;
+  /**
+   * Test support: one named function of a hook alone, as JSON (a text as a
+   * string, a test as a boolean): `name` the reference function's in snake
+   * case (`blank_flow_syntax`, `blank_export_type_star`,
+   * `blanks_export_type_star`, `blank_variance_annotations`,
+   * `has_flow_pragma`, `export_type_star_hint`, `variance_hint`,
+   * `blank_csharp_preprocessor_directives`; `may_change`, the cheap test,
+   * with `arg` the language, a newline and the path), `arg` its second
+   * argument (a path).
+   */
+  debugPreParseStep?(name: string, text: string, arg: string): string;
+  /**
+   * Test support: the milliseconds one application of a language's hook
+   * takes inside the kernel (the least of `repeat` runs; the N-API crossing
+   * of the text not included), for measuring the hook alone.
+   */
+  debugPreParseTime?(language: string, filePath: string, text: string, repeat: number): number;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';
@@ -133,6 +220,10 @@ function debug(msg: string): void {
 
 /** Languages the loaded binary supports (contract-verified). Empty when no kernel. */
 let kernelLanguages: ReadonlySet<string> = new Set();
+/** Documents (template formats) the loaded binary reads whole. Empty when no kernel or none. */
+let kernelDocuments: ReadonlySet<string> = new Set();
+/** Languages whose preParse hook the loaded binary applies itself. Empty when no kernel or none. */
+let kernelPreParse: ReadonlySet<string> = new Set();
 /** undefined = not attempted yet; null = attempted and unavailable. */
 let cached: KernelModule | null | undefined;
 
@@ -155,7 +246,8 @@ function candidatePaths(): string[] {
 
 /**
  * Verify the binary speaks our wire contract: same ABI version and byte-equal
- * NodeKind/EdgeKind tables (kinds cross the boundary as indexes into these).
+ * NodeKind/EdgeKind tables (kinds cross the boundary as indexes into these),
+ * and the same table of the language ids a reference row names.
  */
 function verifyContract(mod: KernelModule, from: string): boolean {
   const info = mod.contractInfo();
@@ -167,6 +259,10 @@ function verifyContract(mod: KernelModule, from: string): boolean {
     a.length === b.length && a.every((v, i) => v === b[i]);
   if (!sameTable(info.nodeKinds, NODE_KINDS) || !sameTable(info.edgeKinds, EDGE_KINDS)) {
     debug(`${from}: NodeKind/EdgeKind tables differ from src/types.ts — ignoring kernel`);
+    return false;
+  }
+  if (!Array.isArray(info.refLanguages) || !sameTable(info.refLanguages, REF_LANGUAGE_IDS)) {
+    debug(`${from}: the reference language table differs from layout.ts — ignoring kernel`);
     return false;
   }
   return true;
@@ -191,8 +287,16 @@ export function getKernel(): KernelModule | null {
         continue;
       }
       if (!verifyContract(mod, candidate)) continue;
-      kernelLanguages = new Set(mod.contractInfo().languages);
-      debug(`loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')})`);
+      const info = mod.contractInfo();
+      kernelLanguages = new Set(info.languages);
+      kernelDocuments = new Set(Array.isArray(info.documents) ? info.documents : []);
+      kernelPreParse = new Set(
+        Array.isArray(info.preParse) && typeof mod.extractFileAsWritten === 'function' ? info.preParse : []
+      );
+      debug(
+        `loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')}; documents: ${[...kernelDocuments].join(', ') || 'none'}; ` +
+          `preParse: ${[...kernelPreParse].join(', ') || 'none'})`
+      );
       cached = mod;
       break;
     } catch (err) {
@@ -202,14 +306,39 @@ export function getKernel(): KernelModule | null {
   return cached;
 }
 
-/** True when the kill switch is off, a verified binary is loaded, and it supports `language`. */
+/**
+ * True when the kill switch is off, a verified binary is loaded, and it
+ * supports `language` (a grammar language it extracts).
+ */
 export function kernelSupports(language: string): boolean {
   if (process.env.CODEGRAPH_KERNEL === '0') return false;
   return getKernel() !== null && kernelLanguages.has(language);
+}
+
+/**
+ * True when the kill switch is off, a verified binary is loaded, and it reads
+ * documents of `kind` (a template format) whole, through `extractDocument`.
+ */
+export function kernelReadsDocument(kind: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  const kernel = getKernel();
+  return kernel !== null && typeof kernel.extractDocument === 'function' && kernelDocuments.has(kind);
+}
+
+/**
+ * True when the kill switch is off, a verified binary is loaded, and it
+ * applies `language`'s `preParse` hook itself (`extractFileAsWritten`), so the
+ * route hands it the file's text as written instead of the hook's output.
+ */
+export function kernelAppliesPreParse(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelPreParse.has(language);
 }
 
 /** Test hook: forget the loaded module so a changed env is re-evaluated. */
 export function resetKernelForTests(): void {
   cached = undefined;
   kernelLanguages = new Set();
+  kernelDocuments = new Set();
+  kernelPreParse = new Set();
 }
