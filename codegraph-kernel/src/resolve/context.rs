@@ -162,8 +162,10 @@ impl Member {
     }
 }
 
-/// A text as JavaScript holds it: UTF-16 code units (offsets and columns are in units).
-pub type Text = Rc<Vec<u16>>;
+/// A text as JavaScript holds it: UTF-16 code units (offsets and columns are
+/// in units), with its newline index (`synth_utils::SourceText`, which derefs
+/// to the units).
+pub type Text = Rc<super::synth_utils::SourceText>;
 /// Lines of a text, each as code units.
 pub type Lines = Rc<Vec<Vec<u16>>>;
 pub type Strings = Rc<Vec<String>>;
@@ -190,6 +192,10 @@ pub struct ImportMapping {
     pub is_namespace: bool,
     pub resolved_path: Option<String>,
 }
+
+/// A file's import mappings as the context hands them out, with the indexes of
+/// `import_lookup.rs` (`ImportList` derefs to `[ImportMapping]`).
+pub type Mappings = Rc<super::import_lookup::ImportList>;
 
 /// `ReExport` (types.ts).
 #[derive(Clone, Debug, PartialEq)]
@@ -280,7 +286,7 @@ pub trait Context {
     /// A node by id (an object literal's listed member too), null when none.
     fn get_node_by_id(&self, id: &str) -> Option<Option<Rc<Node>>>;
     /// A file's import mappings (cached by file only: the first caller's language decides).
-    fn get_import_mappings(&self, file_path: &str, language: &str) -> Rc<Vec<ImportMapping>>;
+    fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings;
     /// The import resolver's answer for a reference (`original` is that reference), null when none.
     fn resolve_import(&self, r: &Ref) -> Option<Option<Resolved>>;
     /// Whether an import specifier names a module outside the repository.
@@ -321,9 +327,154 @@ pub trait Context {
     /// the current reference: `None` for `undefined` (not an alias), `Some(None)`
     /// for `null` (an alias that names no particular class).
     fn resolve_cpp_aliased_type(&self, raw_type: &str) -> Option<Option<CppAliasedType>>;
+
+    /// A value a port derives from one file's text where the reference keeps
+    /// it per context object (`WeakMap<ResolutionContext, Map<file, …>>`,
+    /// dropped by the resolver's `clearCaches`), by the port's `kind`: kept as
+    /// `readFile`'s own answer is (`JsContext`: the session, its text view, the
+    /// epoch, the byte budget). `None` when nothing is kept. Not a member of
+    /// `ResolutionContext`: no host call.
+    fn file_memo(&self, _kind: &'static str, _file: &str) -> Option<Rc<dyn std::any::Any>> {
+        None
+    }
+    /// Keep `value` (about `bytes` bytes) for `file_memo`; a context that keeps nothing drops it.
+    fn keep_file_memo(&self, _kind: &'static str, _file: &str, _value: Rc<dyn std::any::Any>, _bytes: usize) {}
+
+    // ---- resolveImportPath (RES-3; resolve/import_path.rs) ----
+
+    /// `getProjectAliases()` parsed, with the identity of the object
+    /// (`AliasMap::id`): `None` without the member, `Some(None)` for null,
+    /// `Some(Some(Err))` where the value cannot be read (the call defers).
+    fn project_aliases(&self) -> Option<Option<Result<Rc<super::module_config::AliasMap>, String>>> {
+        self.get_project_aliases().map(|o| o.map(|j| j.parse().and_then(|v| super::module_config::AliasMap::from_json(0, &v)).map(Rc::new)))
+    }
+    /// `getNearestAliases(fromFile)` parsed, as [`Context::project_aliases`].
+    fn nearest_aliases(&self, from_file: &str) -> Option<Option<Result<Rc<super::module_config::AliasMap>, String>>> {
+        self.get_nearest_aliases(from_file).map(|o| o.map(|j| j.parse().and_then(|v| super::module_config::AliasMap::from_json(1, &v)).map(Rc::new)))
+    }
+    /// `getWorkspacePackages()` parsed, as [`Context::project_aliases`].
+    fn workspace_packages(&self) -> Option<Option<Result<Rc<super::module_config::WorkspacePackages>, String>>> {
+        self.get_workspace_packages().map(|o| o.map(|j| j.parse().and_then(|v| super::module_config::WorkspacePackages::from_json(0, &v)).map(Rc::new)))
+    }
+    /// `process.cwd()` as UTF-16 units, asked only by a `path` function that
+    /// needs it; `None` where it is not answered (the call defers).
+    fn process_cwd(&self) -> Option<Vec<u16>> {
+        None
+    }
+    /// `process.env['=' + device]` (a drive's own working directory, read by
+    /// `path.win32.resolve`): `Some(None)` for `undefined`; `None`: not answered.
+    fn drive_cwd(&self, _device: &[u16]) -> Option<Option<Vec<u16>>> {
+        None
+    }
+    /// Whether a bare `path.x` of the reference is `path.win32` here
+    /// (`process.platform === 'win32'`): the platform the kernel runs on.
+    fn path_platform_is_windows(&self) -> bool {
+        cfg!(windows)
+    }
+    /// The import resolver's memos of this context object (`ImportMemos`),
+    /// kept as long as the reference keeps its own (until
+    /// `clearImportResolverMemos`); `None` for a context that keeps nothing.
+    fn import_memos(&self) -> Option<Rc<super::import_path::ImportMemos>> {
+        None
+    }
+    /// An effect the port would make on the context (`noteModuleConfigFile`):
+    /// the route performs it when the route is on, and compares it with the
+    /// reference's when checking. A context that carries no effects drops it.
+    fn push_effect(&self, _member: Member, _arg: &str) {}
+    /// Whether this context's `resolveModuleFile` member is `resolveImportPath`
+    /// on the context itself (the resolver's own context), so that a ported
+    /// caller may run the port in its place.
+    fn module_file_is_self(&self) -> bool {
+        false
+    }
+
+    // ---- resolveViaImport (RES-5; resolve/via_import.rs) ----
+
+    /// A host helper of the name matcher (`Helper`, numbered after the first
+    /// three of [`HELPERS`]): the TypeScript function itself, for the run's
+    /// reference and through the same context view. `arg` is the JSON the
+    /// helper's wrapper in kernel-route.ts reads (a node as
+    /// `{"$node":[handle,index],"id":…}`, the very object on the route's side).
+    /// The answer: `None` where it is not answered (no host, a callback that
+    /// threw: the run defers), `Some(None)` for `undefined`, else the JSON
+    /// value (`null` as `Json::Null`).
+    fn helper(&self, _h: Helper, _arg: &str) -> Option<Option<Json>> {
+        None
+    }
+    /// Whether a host call of this run failed (the run will defer whatever it
+    /// computes): a port stores nothing in a memo after it.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
-/// The host functions (unported dependencies) by name, in the order the
-/// kernel numbers them after the members (`contractInfo().resolveHelpers`).
-pub const HELPERS: [&str; 1] = ["resolveCppAliasedType"];
+/// The host functions (unported dependencies, and the process values a port
+/// reads) by name, in the order the kernel numbers them after the members
+/// (`contractInfo().resolveHelpers`). `processCwd` and `driveCwd` answer
+/// `process.cwd()` and `process.env['=' + device]` for Node's `path` (jspath.rs).
+/// The rest are the name matcher's functions `resolveViaImport` calls (RES-5),
+/// until the name-matching packages port them.
+pub const HELPERS: [&str; 16] = [
+    "resolveCppAliasedType",
+    "processCwd",
+    "driveCwd",
+    "goRefQualifier",
+    "isKotlinExtensionInScope",
+    "localReceiverTypePatterns",
+    "pythonFunctionImportKeys",
+    "pythonFunctionModuleAlias",
+    "pythonModuleImportKeys",
+    "pythonReceiverBinding",
+    "resolveMethodOnType",
+    "resolveObjectLiteralBinding",
+    "resolveObjectLiteralMember",
+    "retargetSelfOverload",
+    "rustPathTarget",
+    "tsImportedTypeFile",
+];
 pub const HELPER_BASE: u32 = 64;
+
+/// The name matcher's helpers (`HELPERS[3..]`), by their index in [`HELPERS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Helper {
+    GoRefQualifier = 3,
+    IsKotlinExtensionInScope,
+    LocalReceiverTypePatterns,
+    PythonFunctionImportKeys,
+    PythonFunctionModuleAlias,
+    PythonModuleImportKeys,
+    PythonReceiverBinding,
+    ResolveMethodOnType,
+    ResolveObjectLiteralBinding,
+    ResolveObjectLiteralMember,
+    RetargetSelfOverload,
+    RustPathTarget,
+    TsImportedTypeFile,
+}
+
+impl Helper {
+    pub fn name(self) -> &'static str {
+        HELPERS[self as usize]
+    }
+    pub fn from_name(name: &str) -> Option<Helper> {
+        use Helper::*;
+        [
+            GoRefQualifier,
+            IsKotlinExtensionInScope,
+            LocalReceiverTypePatterns,
+            PythonFunctionImportKeys,
+            PythonFunctionModuleAlias,
+            PythonModuleImportKeys,
+            PythonReceiverBinding,
+            ResolveMethodOnType,
+            ResolveObjectLiteralBinding,
+            ResolveObjectLiteralMember,
+            RetargetSelfOverload,
+            RustPathTarget,
+            TsImportedTypeFile,
+        ]
+        .into_iter()
+        .find(|h| h.name() == name)
+    }
+}
