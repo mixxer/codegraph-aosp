@@ -22,6 +22,8 @@ const HOLDS_NO_PROJECT_STATE: ReadonlyMap<string, string> = new Map([
   ['NOT_IMPORT_NODES', 'keyed by the array of nodes the context handed out, and dropped with it'],
   ['CALLABLE_NODES', 'keyed by the array of nodes the context handed out, and dropped with it'],
   ['SUPERTYPE_NODES', 'keyed by the lower-name result array, discarded when the resolver clears its lower-name cache'],
+  ['CALLABLE_SPANS', 'keyed by the array of nodes the context handed out, and dropped with it'],
+  ['NAMESAKE_PLACES', 'keyed by the array of nodes the context handed out, and dropped with it'],
 ]);
 
 /** A module-level collection that starts empty; one built from a literal (`new Map([`) is a constant. */
