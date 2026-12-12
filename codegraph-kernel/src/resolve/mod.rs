@@ -70,6 +70,10 @@ pub mod via_import_steps;
 // Dart's local scopes (dart-local-scope.ts: readScopes, gateDartLocal's decision,
 // isDartLocallyBound, nameColumn): leaves a later port calls with a file's text and lines.
 pub mod dart_local_scope;
+pub mod go_scopes;
+// goTypePositionTarget (name-matcher.ts): the Go type position gate, with the closure it calls.
+pub mod go_type_positions;
+pub mod head_supertypes;
 
 // The seam gates: type-parameters.ts, override-parameters.ts,
 // python-overloads.ts and swift-type-visibility.ts, with the gate form of the
@@ -92,6 +96,9 @@ pub mod pascal_with;
 // JSON form's functions; Python's sync scopes.
 pub mod import_rest;
 pub mod import_rest_python;
+pub mod bare_calls;
+
+pub mod ruby_ancestry;
 
 use context::Context;
 use outcome::{Outcome, Ref};
@@ -99,7 +106,7 @@ use outcome::{Outcome, Ref};
 /// The functions this binary answers, by the reference's name, in the order
 /// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
 /// one binary's life; the route numbers them by this list, not by its own.
-pub const RESOLVE: [&str; 32] = [
+pub const RESOLVE: [&str; 33] = [
     "isCppConstructorRef",
     "matchCppConstructor",
     "matchShopifyThemeFile",
@@ -136,6 +143,8 @@ pub const RESOLVE: [&str; 32] = [
     "pythonReopenScope",
     "pythonScriptModuleScope",
     "pythonPackageImporters",
+    // name-matcher.ts: the Go type position gate (the gate form).
+    "goTypePositionTarget",
 ];
 
 /// The functions of `RESOLVE` that take strings, not a reference
@@ -146,7 +155,7 @@ pub const STRING_FORM: [&str; 1] = ["resolveImportPath"];
 /// The functions of `RESOLVE` that take a resolved result too (`routedGate` in
 /// kernel-route.ts; `resolveRunGate`): a gate of the result another step
 /// resolved, answering a `seam_gates::GateOutcome`.
-pub const GATE_FORM: [&str; 4] = ["gateTypeParameter", "preferPythonImplementation", "gateSwiftTypeTarget", "gatePascalCall"];
+pub const GATE_FORM: [&str; 5] = ["gateTypeParameter", "preferPythonImplementation", "gateSwiftTypeTarget", "gatePascalCall", "goTypePositionTarget"];
 
 /// Run the gate `RESOLVE[id]` on the result `input` for reference `r`. Each
 /// gate refuses as its reference does first (a result that is not null reaches
@@ -169,6 +178,8 @@ pub fn run_gate(id: u32, input: &seam_gates::GateInput, r: &Ref, context: &dyn C
         }
         // pascal-scope.ts
         Some("gatePascalCall") => pascal_steps::gate_outcome(input, r, context),
+        // name-matcher.ts: the Go type position gate.
+        Some("goTypePositionTarget") => go_type_positions::gate_go_type_position(input, r, context),
         _ => GateOutcome::Defer(format!("no gate {id}")),
     }
 }
@@ -346,6 +357,7 @@ pub fn guarded_run(id: u32, r: &Ref, context: &dyn Context) -> Result<Outcome, S
 pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     use json::Json;
     // A module's own steps, one line a module (`None`: not a name it knows).
+    if let Some(out) = ruby_ancestry::debug_step(name, text, arg) { return out; }
     if let Some(out) = strip::debug_step(name, text, arg) { return out; }
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
@@ -442,7 +454,16 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
     if let Some(r) = dart_local_scope::debug_step(name, data, arg) {
         return r;
     }
+    if let Some(r) = head_supertypes::debug_step(name, data, arg) {
+        return r;
+    }
     if let Some(r) = pascal_steps::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = go_scopes::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = bare_calls::debug_step(name, data, arg) {
         return r;
     }
     if name == "indexBytes" {

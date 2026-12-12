@@ -181,15 +181,28 @@ export const matchJsSuperCall = routed('matchJsSuperCall', writtenOnSuperGate, m
 ```
 
 `routedOnReference` wraps a function of the reference alone (`isCppConstructorRef(ref)`); the
-kernel runs it on an empty context. A call:
+kernel runs it on an empty context.
 
-1. **Off** (`CODEGRAPH_KERNEL_RESOLVE=0`, the kill switch `CODEGRAPH_KERNEL=0`, no binary, a
-   binary that does not list the name in `contractInfo().resolve`, or one whose
-   `resolveMembers` differ): the reference.
+**The route is opt-in.** Unset (or empty) it is off, and every call is the reference's. The
+reason is measured cost: each ported function is called once per reference from the TypeScript
+loop and crosses into the kernel every time, and on 2.4 MB files those crossings made resolving 2
+to 18% slower than the TypeScript path while the port gave nothing back until a whole language
+resolves in Rust. The rule is that the route is never slower than the release. So a function is
+switched on per language later, when that language resolves wholly in the kernel. The switches:
+
+- `CODEGRAPH_KERNEL_RESOLVE=1` (or `on`): the kernel answers, the reference is the fallback.
+- `CODEGRAPH_KERNEL_RESOLVE=check`: both engines answer, and the answers are compared (below).
+- `CODEGRAPH_KERNEL_RESOLVE` unset, empty or `0`, or `CODEGRAPH_KERNEL=0`: the reference. Any other
+  value is the reference too, with one warning per process.
+
+A call:
+
+1. **Off** (unset, `0`, the kill switch `CODEGRAPH_KERNEL=0`, no binary, a binary that does not
+   list the name in `contractInfo().resolve`, or one whose `resolveMembers` differ): the reference.
 2. **The gate** false: `notMine` (`undefined`, `null` or `false`, the reference's own first
    refusal) without a crossing. The gate is the cheap test of the function's first refusals (its
    language, its kind, the shape of its name), and must be exactly those: check mode proves it.
-3. **On** (unset): `resolveBegin` (once per reference object), then `resolveRun(session, view,
+3. **On** (`CODEGRAPH_KERNEL_RESOLVE=1`): `resolveBegin` (once per reference object), then `resolveRun(session, view,
    epoch, generation, presence, id, host)`. A *defer* (a value the kernel cannot hold, a callback
    that threw, a session the kernel no longer holds) is answered by the reference, which meets the
    same failure itself if it is one; a kernel failure (a panic, under `extract_file`'s guards:
@@ -4049,7 +4062,699 @@ pushes each name and turns the list once: on the review's reproducer, port 4.2 /
 Whole index, one core, three runs interleaved, the route on against off (`CODEGRAPH_KERNEL_RESOLVE=0`), medians:
 laravel/framework 18,106 ms on, 17,143 off (+5.6%); excalidraw 13,312 on, 12,604 off (+5.6%). The route is
 slower: most of these functions are cheap in the reference, and a call the gate lets through pays a crossing
-(and `importBindingTail`'s pays two more, its host helpers) for work of a few microseconds. Their value is the
-next packages': once the name matcher is in the kernel, the helpers go and the callers call these without a
+(and `importBindingTail`'s pays two more, its host helpers) for work of a few microseconds. Their value comes
+once the name matcher is in the kernel: the helpers go, and the callers call these without a
 crossing.
 
+## Go's scopes and qualification
+
+`src/resolution/name-matcher.ts` reads a Go text into the names its functions, blocks and statements
+declare, and answers questions about them: which declaration a name at a line and column refers to,
+whether a declaration is redeclared in its block, and through which qualifier a reference is written.
+The port is `codegraph-kernel/src/resolve/go_scopes.rs`, a leaf: nothing is routed, no file under `src/`
+changed, and its entries are reached through `debugResolveLookup`.
+
+### What the port holds
+
+Each function of the reference is ported as its own function, with the same answer on every input,
+quirks included:
+
+- `blankGoCode` → `blank_go_code`: comments and the contents of strings, raw strings and runes become
+  spaces; line feeds and the length stay.
+- `goClosing` → `go_closing`: the offset of the bracket that closes the one at an offset.
+- `goParamNames` → `go_param_names`: the names of a parameter list, each with its offset and the type
+  text after it.
+- `goSignature` → `go_signature`: a `func`'s parameter groups and the offset of its body.
+- `readGoScopes` → `read_go_scopes`: the index of a text (its lines, its brace pairs, its `:=`, `var`,
+  `const` and `func` declarations), with `to_json` for the proof.
+- `goBlockAt`, `goContinuesAfterDot`, `goStatementEnd`, `goHeaderBlocks` → `go_block_at`,
+  `go_continues_after_dot`, `go_statement_end`, `go_header_blocks`: the block around an offset, where a
+  statement ends, and the blocks of a header.
+- `goScopesOf` → `scopes_of`: the scopes of one name in the index, each with the position of its
+  declaration in the name's list.
+- `goLocalDeclAt`, and the offset `goLocalDecl` computes → `go_local_decl_at`, `go_offset`: the
+  declaration a name at a line and column refers to.
+
+The index keeps three memos, each read on demand and kept with the index, so a caller that keeps the index
+keeps them too. The clause lines of each block (`clauses`) are read by one pass of the clause pattern over the
+text, the first time a name's scopes are computed, and a local's scope ends at the next clause of its own block
+by a search of that block's list. A name's scopes sorted by their start, with a tree of maxima over their ends
+(`finders`), answer the local-declaration question by a binary search and a walk down the tree. A name's scopes
+grouped by the block their declaration belongs to (`redeclared`) answer the redeclaration question from one
+group. None of the three changes an answer; each question reads what it needs rather than every declaration of
+its name. The reference keeps the same three on its own index (`goClauseLines`, `goScopeFinder` and
+`goBlockScopes`, in the index's `clauses`, `finders` and `blockScopes`), so the two read what they need alike.
+- `goRedeclared` → `go_redeclared`: the declaration that redeclares a given declaration of a name.
+- `goLocalDeclarationAt` → `go_declaration_place`: the line and column of a declaration, from its offset.
+- The text part of `goRefQualification` → `go_written_qualifier`: the qualifier a reference is written
+  through.
+
+### Units
+
+A text is a slice of UTF-16 code units, as JavaScript holds it. Every offset and length is in units, a
+lone surrogate is one unit, and no function converts a text to a Rust string. A read of a unit goes
+through `code.get(i)`, so an offset past the end reads as nothing, as `undefined` does in JavaScript;
+`sl(code, a, b)` clamps both ends the way `slice` does.
+
+### How the patterns are matched
+
+Each regular expression of the reference is a hand-written matcher beside its function, and its comment
+gives the JavaScript pattern. The matcher reads the same units in the same order: greedy where the pattern
+is greedy, a lookbehind reads the one unit before, and a match that the pattern would reach only by giving
+back a unit is not taken. Examples:
+
+- `/^\s*([A-Za-z_]\w*)/`: a parameter's name, after the blanks, one identifier, greedy.
+- `/^\s*\.(?!\.\.)/`: a dot after the blanks that is not the start of `...`.
+- `/(?<![\w.])(?:var|const)\b[ \t]*/g`: a `var` or `const` keyword that is not part of a longer word or a selector.
+- `/(?<![\w.])func\b/g`: the same test for `func`.
+- `/\n[ \t]*(?:case\b|default[ \t]*:)/g`: the start of a `case` or a `default :` clause in a block.
+- `/^[ \t]*&?[ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\{/`: the type of a composite literal, with an
+  optional `&`; a qualified name with no identifier after its dot does not match.
+- `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.$/`: a qualifier before a dot at the end of the text before a
+  reference, where the unit before it is not a word or a dot (or it is `...`).
+- `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.name\b/`: a qualifier written before the name, the first one from the left.
+- `/[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)/y`: the names of a `var` spec, read whole, sticky at
+  the spec's start.
+- `/^[ \t]+([^\s=;][^=;\n]*?)[ \t]*(?:[=;\n]|$)/`: the type of a `var` spec, up to `=`, `;` or a line end.
+- `/^[ \t]*=(?!=)/`: a spec's `=`, not the start of `==`.
+- `/\.\s*\S/y`: a dot after which the statement goes on.
+
+The check that a matcher reads the reference's units is the comparison of each function's answer with the
+reference's, on the texts the proof and the tests give it.
+
+### Quirks kept
+
+- A `'` inside a word starts a rune: `x'y` blanks to the next `'` or to a line end.
+- A string or a rune ends at a line feed.
+- A function or parameter name is read from a window of 128 units, so a longer name is cut there.
+- A short declaration's right side is read through 158 units after its `:=` (`sl(i + 2, i + 160)`): a
+  callee or a written type beyond that is not seen.
+- A `var` spec's type is read through a window of 160 units, and the `=` after a name through one of 40.
+- A `}` with no `{` opens no block (`go_block_at` answers none for it), and `go_closing` from a closer
+  drives the depth below zero and goes on.
+- A group that never closes (`var (` with no `)`) runs to the end of the text, and its specs are read.
+- A commented-out declaration or directive has no part here: `blankGoCode` blanks every `//` and `/* */` comment
+  to spaces before the index is read, so `// x := 1` and `//go:build linux` declare nothing.
+
+### Where the reference grows with the square
+
+The proof's `square` mode times five shapes, each alone at three sizes, the reference and the port inside the
+kernel, median of three, in milliseconds. Each step's exponent is computed from the unrounded readings (1 is linear,
+2 is quadratic); a step whose smaller reading is under 1 ms is marked, and its exponent is a rough figure. The
+`--smoke` run compares each shape at its two smaller sizes with the reference: 15,008 comparisons, 0 differences.
+
+| Shape | Sizes | Reference | Port |
+|---|---|---|---|
+| `blankGoCode` of one line of `"s" ` repeated (units) | 200k / 400k / 800k | 92.5 / 356.5 / 1,393.3 (steps 1.95, 1.97): follows the square | 0.64 / 1.30 / 2.69 (steps 1.02, 1.05, the first near the floor): does not follow |
+| `goScopesOf` for `x`: 3,000 declarations of `x`, then 3,000 `case` lines | 300 / 1,500 / 3,000 | 0.51 / 1.73 / 2.46 (steps 0.76 near the floor, 0.51): does not follow | 0.09 / 0.44 / 0.91 (steps 1.00, 1.06): linear |
+| `goScopesOf` for `x`: a statement, a dot, then n blank lines | 2,000 / 10,000 / 20,000 | 22.5 / 580.5 / 2,292.1 (steps 2.02, 1.98): follows the square | 0.02 / 0.08 / 0.17 (steps 1.00, 1.04, near the floor): does not follow |
+| `goScopesOf` for `x`: a declaration group that never closes, `var (` on each of n lines | 2,000 / 10,000 / 20,000 lines | 77.0 / 1,925.3 / 5,213.0 (steps 2.00, 1.44): follows the square | 22.3 / 569.3 / 2,294.5 (steps 2.01, 2.01): follows the square |
+| `goLocalDecl` for `b`: n functions that each declare `b` and call it, one question at each `b.` | 2,500 / 5,000 / 10,000 functions | 16.6 / 15.0 / 28.7 (steps -0.15, 0.94): does not follow | 3.05 / 6.15 / 12.53 (steps 1.01, 1.03): linear |
+
+The reference still follows the square on three shapes: the one-line blank, which is not one of the three lookups,
+the statement with a dot, and the group that never closes. The port follows it on one, the group that never closes.
+On the dot shape the port no longer does: `go_statement_end` keeps the last unit since the statement's start, so a
+line feed is judged without walking back over the blank lines before it, and the time is about linear.
+
+The group that never closes is the port's one quadratic shape at this size, with exponents of 2.01 at both steps.
+Where its time goes: each `var (` with no `)` makes `scan_var_const` call `go_closing` from its `(`, which runs to the
+end of the text, and then read the group's specs over the same span. So n groups cost about n times the rest of the
+text, while the answer grows by about one declaration a group. The reference has the same shape (its exponents are 2.00
+and 1.44). The port keeps the reference's scan here; a later change would have to read each group's end once.
+
+The reference no longer follows the square on the two shapes the three lookups cover. Its case-line shape is about
+linear (its clause search reads each block's clause lines once; at 0.5 to 2.5 ms the readings are near the timer's
+floor, so the step ratio is only indicative). Its same-name shape is linear too (16.6, 15.0 and 28.7 ms at 2,500,
+5,000 and 10,000 functions). The port and the reference now use the same three structures: the clause lines of each
+block, a name's scopes sorted by their start with a tree of maxima over their ends, and a name's scopes grouped by the
+block their declaration belongs to.
+
+### Growth
+
+On the sixteen growth shapes (`GO_SHAPES`, at 0.3, 1.2 and 3.9 MB) the port is linear. Each step's exponent, computed
+from the unrounded readings, is 0.98 to 1.05 for the index's first step (0.3 to 1.2 MB) and 0.97 to 1.05 for the second
+(1.2 to 3.9 MB); the questions' exponents are 0.58 to 0.97 and 0.82 to 1.07. The reference's index is timed at the
+smallest size only: on one line of `x := f(y); ` repeated at 0.3 MB it takes 1,742.8 ms, against 15.0 ms for the
+port's index of the same text. The growth ticket was strict and ran alone: 16 shapes, 32 comparisons, 0 differences,
+0 errors.
+
+The test file holds six index shapes to the proportion (many small functions, one enormous function of locals, var and
+const groups, functions with a 30-parameter list, if headers, and a statement with a dot followed by 2,000 to 20,000
+blank lines, the last at ten times the text), each on three sizes from 250 thousand to 4 million units, except the dot
+shape, which is measured on its two sizes with the ratio under twenty. With the old statement end that ratio was 26.7.
+The three shapes of the lookups of one name (functions that each declare `b`, functions that each take `t`, and one
+function of `t.Run` closures) are held the same way, each on the same sizes with one question at every occurrence of
+the name.
+
+### What a later port calls, and where the memos live
+
+The port's entries are `go_scope_index_of_text` (a text's index as the reference reads it: blanked, then
+read), `scopes_of` (a name's scopes, kept in the index once asked), `go_local_decl_at`, `go_redeclared`,
+`go_offset`, `go_declaration_place` and `go_written_qualifier`. The port holds no memo across calls.
+
+The reference keeps two memos per context object, in a `WeakMap` by context: the index of each file,
+up to 64 files with the oldest out (`goScopeIndex`), and the qualification of each reference, keyed by
+file, line, column and name (`goRefQualification`). `clearNameMatcherMemos` drops both. A caller that asks
+these questions should keep the index per context and per file, and the qualifications per reference
+place and name, and drop both when the files of the context change. The index is read from the blanked
+text, with the lines joined by `\n`, as the reference reads them.
+
+### How it was proven
+
+`scripts/resolve-go-scopes-proof.mjs` (with `scripts/resolve-go-scopes-lib.mjs`) holds the port to the
+reference function for function. Per file, in four forms (as written, with CRLF line ends, and two
+damaged copies: cut at a random unit, and one `}` dropped): `blankGoCode`; the scope index of the blanked
+text; `goScopesOf` for every name the index declares (at most 400 a file); `goLocalDecl` at 60 token
+starts of each name and at each declaration's own place; `goRedeclared` at every position of 50 names;
+and `goWrittenQualifier` for 200 identifiers, each at its own column and one either side.
+
+| Run | Forms | Comparisons | Differences |
+|---|---|---|---|
+| 22 shallow clones of public Go projects, every `.go` file under 4 MB (`projects`): the standard library's `src`, Kubernetes client-go and API, etcd, Prometheus, Terraform, Docker CLI, Traefik, MinIO, Hugo, Caddy, Pebble, grpc-go, Fiber, Echo, testify, logrus, fx, protobuf, cobra, samber/lo, gorilla/mux | 99,040 | 226,091,809 | 0 |
+| Random texts of 1 to 60 tokens (`random`, 200,000 texts) | 200,000 | 10,574,843 | 0 |
+
+Across the projects, 24,760 files were compared in each of their forms, and none errored. The reference
+read every one of those files whole, up to 4 MB; the growth timings gave it at most 0.3 MB.
+
+`__tests__/kernel-resolve-go-scopes.test.ts` holds 54 tests: the written texts in every form, random
+texts, every text of a small vocabulary, each function held to the reference, the lookups of a name on written
+and random texts, and the growth tests (six for the index and three for the lookups of a name).
+The file took 15.5 seconds in each of three runs on the machine that measured it, of which the tests took 14.3 to 14.4 seconds.
+
+## Go's type positions (`goTypePositionTarget`)
+
+The port is `codegraph-kernel/src/resolve/go_type_positions.rs`, routed in the gate form (`routedGate`,
+as `gateTypeParameter` is: `gateOf` is `() => true`, see below). The reference is
+`goTypePositionTargetReference` in `src/resolution/name-matcher.ts`; `goTypePositionTarget` is the routed
+function the seam calls (`gateTargetKind` in `src/resolution/index.ts`, the branch "A Go type position").
+
+**The closure.** Each function the reference calls is ported in the module, statement for statement:
+`goImportPackageDir`, `goPackageDir` (the posix `dirname` of the path with `\` read as `/`), `goBareTypeDir`,
+`goDotImports` (per file, `GO_DOT_IMPORTS`), `goPackageTypes`, `preferCallSiteFile` (its first element),
+`GO_TYPE_KINDS`, and `goRefQualification` (per file and reference, `GO_QUALIFIERS`). Reused, not copied:
+`go_scopes.rs`'s `go_scope_index_of_text`, `go_offset`, `go_local_decl_at` and `GoDecl` (the scope index of a
+file and `goLocalDecl`), `import_lookup.rs`'s `imports_bound_to` (the first import bound to a name), and
+`jspath::posix::dirname`. The context members read are `getNodeById`, `getGoPackageDir`,
+`getImportMappings`, `getNodesByName`, `getFileLines` and `readFile`.
+
+**Memos.** The reference keeps three memos per context object (`GO_DOT_IMPORTS`, `GO_SCOPE_INDEXES`,
+`GO_QUALIFIERS`) and `clearNameMatcherMemos` drops them. The port keeps each as a file memo
+(`Context::file_memo`, the kind `goDotImports`, `goScopeIndex`, `goQualifiers`), which the session drops
+when its epoch moves, so a memo never outlives the epoch it was made in. The reference's cap of 64 files
+in `GO_SCOPE_INDEXES` is not mirrored: it bounds memory, not an answer.
+
+**The gate.** The reference's first refusal reads the target's language, which the gate form cannot
+see, so the route's gate is open for every reference. The seam calls the function for Go references
+only, so nothing is kept back for a reason it could not check.
+
+**Patterns.** Each regular expression is matched by hand, beside its JavaScript source in the code:
+`/^(?:func|type|var|const)\b/`, `/^\s*(?:import\s+)?\.\s+"([^"]+)"/`, `/\/\/.*$/` (the first `//` after the
+last line terminator), `/(?:^|[^\w.])type\s+([A-Za-z_]\w*)/g`, `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.$/`, the
+`(?<![\w.])name\b` test and its dotted search, and `/^[*&\s]*([A-Za-z_]\w*)\.[A-Za-z_]\w*$/`. Each is a
+single pass over one line with no backtracking to give back: the word-character runs are maximal, so the
+identifier a pattern can take is fixed by its end.
+
+**Defers.** A position that is not a whole number, and a path or a declared type that holds a lone
+surrogate, is a defer: the route then answers with the reference.
+
+**Proof.** `__tests__/kernel-resolve-go-type-positions.test.ts` holds the written cases (each branch above,
+CRLF files, a result that is not known, a non-Go target), 360 generated projects of 2 to 4 packages
+(2,160 calls, seeded: `scripts/resolve-go-type-positions-lib.mjs`), the live route in check mode, and the
+growth of one file to 32,000 references. The reference is the compiled `name-matcher` module of the build,
+loaded whole: its closure spans most of the file, so it is not cut out by name.
+## Whether a call is written bare
+
+`src/resolution/name-matcher.ts` has three small functions that read one line of a file and say
+whether a reference is written with nothing before it: `isReceiverLessCall` (every language),
+`isGoBareName` (Go; it calls the first) and `isBarePhpCall` (PHP). They are ported in
+`resolve/bare_calls.rs` as leaves, as the Dart section describes its own: each takes the line it reads
+as an argument, nothing is routed, no file under `src/` changed, and nothing of the port holds a
+context or a memo.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `isReceiverLessCall(ref, context)` (`CALL_OPENER`, `JS_PEELED_CALLEE_TAIL`, `RECEIVER_TAIL_CHAR`, `WHITESPACE`, `WORD_CHAR`, `BARE_CALL_KEYWORDS`, `JS_FAMILY`) | `receiver_less_call(is_calls, name, js_family, line, column)` | `bool`; `line` is `None` where the reference has no line |
+| `isBarePhpCall(ref, context)` | `bare_php_call(is_php, is_calls, name, line, column)` | `bool` |
+| `isGoBareName(ref, context)` (the name test, the conversion test, the blanking of literals, the search for the name) | `go_bare_name(is_go, is_calls, name, call_line, line, column)` | `bool` |
+
+A column is an `f64` (the reference adds to it, compares it and indexes with it as a number), and a
+text is a sequence of UTF-16 units. No function panics on any input.
+
+### How a caller reads the line
+
+The reference gets its line in two ways, and a caller must give the port the line the same way:
+
+- With a line cache (`getFileLines`), the line is the cache's line. The resolver's cache splits the
+  file on `\r?\n`.
+- Without one, `isReceiverLessCall` and `isBarePhpCall` read `readFile(f).split('\n')`, so a line
+  keeps a `\r` at its end. `isGoBareName` reads `readFile(f).split(/\r?\n/)` for its own answer,
+  after `isReceiverLessCall` has read the call line its way.
+
+So `isGoBareName` reads the line two ways, and the two differ only on a line that ends in `\r` before
+its `\n`. The port takes both lines as separate arguments (`call_line` and `line`); `None` is a line the
+file does not have.
+
+### JavaScript's behaviours the port keeps
+
+- **A column that is not a whole index reads no unit.** `line[1.5]` is `undefined`
+  (`unit_at`), and a pattern tested against `undefined` tests the word `undefined`: `RECEIVER_TAIL_CHAR`
+  is true for it and `WORD_CHAR` is true for it (`is_receiver_tail`, `is_word_char`).
+- **`startsWith` and `slice` with odd numbers.** A fraction is cut toward zero, a negative counts from
+  the end, NaN is 0, and `startsWith` clamps its position into the line (`to_integer`, `starts_with_at`,
+  `slice`, `slice_from`).
+- **A sticky pattern's `lastIndex`.** A value at or below zero starts at 0; a value past the line's end
+  fails the test (`sticky_start`).
+- **`Math.min` with NaN.** `Math.min(column, line.length)` is NaN when the column is NaN; Rust's `min`
+  would return the length, so the port has its own (`js_min`).
+
+### The patterns by hand
+
+Each is a hand-written matcher with its JavaScript source in a comment above it:
+
+| JavaScript | Port |
+|---|---|
+| `/\s*(?:\?\.\s*)?[(<]/y` | `call_opener` |
+| `/\s*[!)]\|\s+(?:as\|satisfies)(?![\w$])/y` | `peeled_callee_tail` |
+| `/[.\w$\])]/` (on `undefined`: true) | `is_receiver_tail` |
+| `/\s/`, `/\w/` | `is_ws` (`jstext::is_space`), `is_word_char` (`jstext::is_word`) |
+| `/^\w+$/` (PHP name) | the test in `bare_php_call` |
+| `/^[A-Za-z_]\w*$/` (Go name) | `is_go_name` |
+| `^\(\s*\*?\s*NAME\s*\)\s*\(` on the line from the column | `conversion_head` |
+| `/"(?:[^"\\]\|\\.)*"\|`[^`]*`/g`, replaced by spaces | `blank_strings`, `double_quoted_end` |
+| `(?<![\w.])NAME\b` | `holds_bare_name` |
+| the 19 keywords of `BARE_CALL_KEYWORDS` | `is_bare_call_keyword` |
+
+`isGoBareName`'s last step blanks the string literals of a line before it searches for the name. A line
+with no double quote and no backtick has nothing to blank, so the port searches the line itself and
+copies nothing (`go_bare_name`, step 6).
+
+### How it was proven
+
+`__tests__/kernel-resolve-bare-calls.test.ts` holds the port to the reference, answer for answer
+(`scripts/resolve-bare-calls-lib.mjs` cuts the reference's functions out of `name-matcher.ts` by name
+and evaluates them as the build compiles them). The counts below are the final file's: the file
+prints the queries each comparison made, in one run with the counts written out. The three final runs
+of the file passed after it. For the bare-call and PHP steps: 2,868 queries on the
+written bare-call lines and 1,410 on the written PHP-call lines (each with the odd columns of its line),
+648 on the family shapes, 252, 72 and 90 on the text lines of the three steps read through `readFile`,
+the grid of every line of up to three tokens of the vocabulary and up to four of a small one at every
+column (14,877,176 bare and 7,438,588 PHP queries), 20,000 random lines in four languages for both
+steps, and 20,000 timed queries on a 200-unit line for each step, which must take under 2 seconds. For
+`isGoBareName`: 852 queries on the written Go lines (with the odd columns), 32 queries on two-line texts,
+11,565,534 grid queries, 20,000 random Go lines, and 20,000 timed queries. The timings (under 1 ms for
+the bare and PHP steps, 7.78 to 7.93 ms for Go) are from the earlier final runs of the same timed
+queries; the final runs print no timings. Growth has five checks of its own, described below.
+
+`scripts/resolve-bare-calls-proof.mjs projects` runs every source file of 47 open-source projects through
+the three functions: every identifier of every line at its own column, one left and one right, as a call
+and as a non-call, with the CRLF copies. The runs compared:
+
+| Run | Files | Lines | `bareCall` queries | `barePhpCall` queries | `goBareName` queries | Differences |
+|---|---|---|---|---|---|---|
+| 1 | 5,851 | 750,144 | 19,692,492 | 399,906 | 1,478,052 | 0 |
+| 2 | 5,851 | 2,113,079 | 56,842,836 | 0 | 878,208 | 0 |
+| 3 | 5,847 | 1,275,611 | 36,969,762 | 0 | 0 | 0 |
+| 4 | 5,824 | 1,013,307 | 32,551,596 | 2,138,166 | 0 | 0 |
+| All | 23,373 | 5,152,141 | 146,056,686 | 2,538,072 | 2,356,260 | 0 |
+
+Two projects of the 47 hold no file the three functions read. Two projects of more than 3,000 files
+(prettier and effect) are sampled to 3,000 files each by a seeded generator. A file over 2 MB is skipped.
+
+The planted faults, one at a time, each followed by a run of the test file. Twelve faults were planted in `receiver_less_call` and `bare_php_call`, and all twelve made the file fail; eleven were planted in `go_bare_name`, nine made the file fail (the seventh only after a written query was added for it), and two change no answer. On the port, two faults broke the quote test of `go_bare_name` step 6: (a) reads only the double quote, and (b) reads only the backtick. Each made the file fail on an answer. On the growth shapes, a copy of the whole line
+at the top of `receiver_less_call` (c) makes the shape (i) checks of `bareCall` and `goBareName` fail on
+their ratio, and the same copy at the top of `bare_php_call` (d) makes the `barePhpCall` check fail. Two of the
+eleven faults planted on `isGoBareName` earlier change no answer the file can reach, and they are
+equivalent to the reference: taking the minimum of the column and the length in the non-call branch (a name is never at a
+column past the end), and reading the call line where the reference does not, which differs only in a
+trailing `\r` that no read of the line sees.
+
+### Growth
+
+Each row is 20,000 queries on one line, least of three for each engine; the port's time is the least of
+three readings of one frame of a batch, times the number of batches (the batches are equal).
+
+The sizes are counts of the shape's unit: repeats of `x ` (two UTF-16 units each, so the word before the
+name is one letter) for shapes (i) and (ii), characters for (iii) and (iv), letters or spaces for (v) and
+(vi). The times are milliseconds for 20,000 queries on one line, least of three, for each engine. Shapes
+(v) and (vi) run to 20,000 only.
+
+| Step | Shape | Engine | 200 | 2,000 | 20,000 | 200,000 |
+|---|---|---|---|---|---|---|
+| bareCall | (i) | port | 0.47 | 0.42 | 1.73 | 1.35 |
+| bareCall | (i) | reference | 2.28 | 2.28 | 2.19 | 2.39 |
+| bareCall | (ii) | port | 0.45 | 0.42 | 1.46 | 1.49 |
+| bareCall | (ii) | reference | 2.33 | 2.26 | 2.48 | 2.39 |
+| bareCall | (iii) | port | 0.06 | 0.07 | 0.07 | 0.08 |
+| bareCall | (iii) | reference | 0.11 | 0.11 | 0.12 | 0.12 |
+| bareCall | (iv) | port | 0.06 | 0.07 | 0.07 | 0.08 |
+| bareCall | (iv) | reference | 0.12 | 0.13 | 0.11 | 0.11 |
+| bareCall | (v) | port | 4.80 | 44.95 | 434.29 | not run |
+| bareCall | (v) | reference | 54.72 | 530.97 | 4677.09 | not run |
+| bareCall | (vi) | port | 4.57 | 43.97 | 427.57 | not run |
+| bareCall | (vi) | reference | 50.46 | 496.71 | 4976.97 | not run |
+| barePhpCall | (i) | port | 0.40 | 0.35 | 1.25 | 1.29 |
+| barePhpCall | (i) | reference | 1.67 | 1.68 | 1.63 | 1.45 |
+| barePhpCall | (ii) | port | 0.32 | 0.56 | 1.24 | 1.54 |
+| barePhpCall | (ii) | reference | 1.49 | 1.45 | 1.49 | 1.49 |
+| barePhpCall | (iii) | port | 0.02 | 0.03 | 0.03 | 0.03 |
+| barePhpCall | (iii) | reference | 0.05 | 0.11 | 0.04 | 0.05 |
+| barePhpCall | (iv) | port | 0.02 | 0.03 | 0.03 | 0.04 |
+| barePhpCall | (iv) | reference | 0.05 | 0.09 | 0.05 | 0.05 |
+| barePhpCall | (vi) | port | 4.57 | 43.64 | 426.83 | not run |
+| barePhpCall | (vi) | reference | 50.42 | 489.98 | 4892.92 | not run |
+| goBareName | (i) | port | 0.93 | 1.06 | 2.61 | 2.65 |
+| goBareName | (i) | reference | 2.82 | 2.75 | 2.70 | 2.62 |
+| goBareName | (ii) | port | 0.88 | 1.08 | 2.56 | 3.22 |
+| goBareName | (ii) | reference | 2.26 | 2.62 | 2.59 | 2.61 |
+| goBareName | (iii) | port | 8.32 | 82.13 | 804.20 | 7993.91 |
+| goBareName | (iii) | reference | 5.47 | 19.92 | 160.38 | 1570.45 |
+| goBareName | (iv) | port | 10.27 | 99.90 | 983.89 | 9732.25 |
+| goBareName | (iv) | reference | 15.63 | 114.78 | 1124.00 | 11035.34 |
+| goBareName | (v) | port | 4.86 | 44.55 | 435.40 | not run |
+| goBareName | (v) | reference | 54.92 | 530.76 | 4744.50 | not run |
+| goBareName | (vi) | port | 4.87 | 45.66 | 438.22 | not run |
+| goBareName | (vi) | reference | 52.46 | 508.06 | 4967.88 | not run |
+
+Plainly, from the table: the time of shapes (i) and (ii) does not grow with the line, in either
+engine. The time of shape (v), where the word before the name is the whole line, grows with that word,
+and the time of shape (vi), blanks before the name, grows with the blanks, in both engines: each walks
+back over what precedes its name. Neither makes a line of many calls slow: each call walks only the
+blanks and the one word before its own name, and no two calls of a line share them, so the calls of one
+line together read it at most once. The last branch of `isGoBareName`, for a non-call whose name is not
+at its column (shape (iii)) and for a line with an unclosed quote (shape (iv)), reads the whole line,
+once a question, in both engines. So the time grows with the line only where a question walks back over
+a word or over blanks (shapes (v) and (vi)), or where the last branch of `isGoBareName` reads the whole
+line (shapes (iii) and (iv)).
+
+On the Go line of shape (iii) at 200,000 characters the port takes 7,994 ms and the reference 1,570 ms:
+the port's search for the name is the slower of the two, though both grow alike.
+## The supertypes a class's head names
+
+`declaredSupertypes` (name-matcher.ts) answers the names a class declaration says it extends or implements. For
+eleven languages it reads them from the lines of the class's own head: Pascal (`TFoo = class(TBase, IFoo)`), Ruby
+(`class Foo < Bar`), PHP (`extends`), the TypeScript family (TypeScript, TSX, JavaScript, JSX: `extends` in the
+head, type parameters and arguments left out), Python (the base list), and Java, C# and Kotlin (the clause after
+`extends` or `implements`, or after the first `:`). Dart, Swift, Objective-C and Scala ask the project by the
+class's name; those are the supertypes a type's declarations name (a separate module), and the dispatcher joins them later.
+
+The port is `codegraph-kernel/src/resolve/head_supertypes.rs`, leaves over the kernel's `Context`: the core
+`head_supertypes_of` takes the lines directly, and `head_supertypes` is the core on the lines a context gives. The
+debug step `headSupertypes` frames a batch: the batch's reference side gets getFileLines (each file crosses as its
+lines) or only readFile (each file crosses as its text, which the port splits with the splitter `lines_of` uses).
+The port keeps no memo: the reference's memo only remembers answers that are pure functions of the class and its
+file, so each question is answered afresh.
+
+### Quirks kept
+
+- JavaScript's `slice` on the start line: a start line of 0 reads the last lines of the file (`slice(-1, …)`), and a
+  start past the file reads nothing. Python is different: its pythonBaseList reads `lines[startLine - 1]`, so
+  start line 0 never holds a name.
+- Python's base list is read from the head line to the larger of the end line and the start line; a comment is cut
+  after the last line terminator of its text (a `#` before a lone CR stays); the brackets inside the list are
+  removed innermost first (an unmatched `[` survives, so `class A(B[C):` gives B and C).
+- The Java family's head is the nine lines from the start line joined by spaces, so a `//` comment takes the rest
+  of the nine lines, and a `/* … */` comment is closed by a `*/` starting at least two units after its `/*` (`/*/`
+  is not closed by itself). The names are a capital letter starting a run of word units anywhere, also inside a
+  word (`myList, Other` gives List and Other).
+- TypeScript's head: a `>` directly after `=` (an arrow) does not close a type-argument list.
+
+### What the port reads once where the reference reads again
+
+The reference's bracket removal runs its regular expression again until no bracket group is left; the port takes
+the bracket pairs with one stack and removes them in one pass. The assignment and call cuts of Python judge each
+run of word units once: a run that is not followed by the pattern fails at every start inside it alike, so it is
+passed over whole. The Java family's comment search remembers how far a failed `/*` search read: every `/*` before
+the line terminator that stopped it fails the same way, so a head of many unclosed comments takes time linear in
+its length. Each of these is held by a growth test (see Growth).
+
+### Counts
+
+The proof (`scripts/resolve-head-supertypes-proof.mjs`, `projects` mode) indexed 45 real projects in the eleven
+languages (the Pascal, Ruby, PHP, WordPress, TypeScript and JavaScript, Python, Java, C# and Kotlin folders of the
+project corpus; WordPress with 3,000 files at most). It asked every class-like node (kinds class, interface, struct,
+trait, enum, record, module) of 19,276 files: 59,511 classes, each asked three ways (as written, with CRLF texts,
+and without getFileLines): 178,533 questions, of which 87,828 answers hold a name. Differences: 0 in every run.
+
+| Language | Classes asked (as written) |
+|---|---:|
+| Pascal | 5,042 |
+| Ruby | 5,103 |
+| PHP | 2,391 |
+| TypeScript | 2,699 |
+| TSX | 374 |
+| JavaScript | 7,180 |
+| JSX | 562 |
+| Python | 6,167 |
+| Java | 7,829 |
+| C# | 10,700 |
+| Kotlin | 11,464 |
+
+The test file (`__tests__/kernel-resolve-head-supertypes.test.ts`, 16 tests) holds the written rows: 28 Pascal,
+Ruby and PHP rows, 15 TypeScript-family rows (each through TypeScript, TSX, JavaScript and JSX), 16 inner-name rows
+(two with lone surrogates), 53 Python and Java-family rows (eight of them written to separate the planted faults).
+The generated questions: 20,000 heads per language for Pascal, Ruby, PHP and TypeScript at three start lines and
+three names (720,000 questions, in a looser and a tighter half), 20,000 each for Python, Java, C# and Kotlin (720,000
+more), CRLF and no-getFileLines sets of 5,000 heads each per language (720,000 questions), tsx, javascript and jsx at
+2,000 heads each (54,000), the inner names on 200,000 texts, the TypeScript class head and the two Python and
+Java-family leaves on 200,000 texts each. In the tighter half of each language over a fifth of the answers hold a
+name (measured with the reference alone: Pascal 35.9%, Ruby 31.4%, PHP 45.4%, TypeScript 41.6%, Python 22.2%, Java
+53.9%, C# 50.7%, Kotlin 47.2%; Python's rate is capped because its start line 0 never holds a name).
+
+### Planted faults
+
+Sixteen faults in the names, Pascal, Ruby, PHP, TypeScript-family and dispatcher rules, each applied alone to the port,
+built, and run against the test file: each failed a test on an answer, and the file was restored after each. Twenty
+faults in the Python and Java-family rules: eighteen fail a test on an answer; two are speed faults, and the
+growth tests catch them on their ratios: a bracket removal repeated until nothing changes (the plain way, innermost
+group by group), and a comment search started again from each `/*`. A copy of the reference with one line of the
+class head changed also fails on answers.
+
+### Growth
+
+The growth tests measure the port's `time:headSupertypes` on one question, the least of three sums of four runs,
+at 2,500, 10,000 and 40,000 units, in four shapes: Python nested brackets, a Python base list with no `=`, a Java
+run of capitals with no follower, and Java comments that never close (`/* ` repeated, a space after each opener: a
+`/*` repeated with no space closes itself at each `*/` it forms). Each step's ratio must stay under 10, and the
+largest size under 3 seconds. The ratios are judged off Windows only: there a reading follows the memory a call
+touches, so a ratio between sizes misreads.
+
+The growth readings of the port (taken once under a strict heavy ticket):
+
+| Shape | 2,500 | 10,000 | 40,000 | Ratios |
+|---|---:|---:|---:|---:|
+| Python nested brackets | 0.065 ms | 0.247 ms | 0.889 ms | 3.79, 3.60 |
+| Python base list, no `=` | 0.170 ms | 0.632 ms | 2.490 ms | 3.72, 3.94 |
+| Java run with no follower | 0.057 ms | 0.213 ms | 0.817 ms | 3.71, 3.84 |
+| Java comments, never closed | 0.268 ms | 1.045 ms | 4.205 ms | 3.90, 4.02 |
+
+Each shape grows with the size (a 4x step is about 4x), where the faults above grow about 16x.
+
+### Speed
+
+Twenty thousand questions on one file of 20,000 one-line classes answer under five seconds in the port, for Python
+and for Java (`time:headSupertypes`); the timed test is in the test file.
+
+### Not verified
+
+Linux and Windows. The growth ratios are not judged on Windows (see Growth).
+## Ruby's ancestry
+
+`src/resolution/name-matcher.ts` answers four questions about Ruby declarations from a context: what
+a class or module mixes in, and its superclass (`rubyMixinsOf`); the ordered ancestors of a namespace
+(`rubyAncestry`); the methods an owner declares under a name (`rubyMethodsOf`); and the class method a
+class answers past its own (`findRubyClassMethod`). The port is `resolve/ruby_ancestry.rs`. Like the
+Dart and Rust scope modules it is a set of leaves over the kernel's `Context` trait: nothing is
+routed, no file under `src/` changed, and the crate holds no state of its own. The reference keeps four
+memos per context; the port keeps the same four in a `RubyMemos` that the caller owns and passes to
+each call (see "Its memos" below).
+
+| Reference | Port | Answer |
+|---|---|---|
+| `rubyTestSuite`, `isRubyDeclarationVisible`, `rubyRunOf` | `ruby_test_suite`, `is_ruby_declaration_visible`, `ruby_run_of` | `Option<String>`, `bool`, `String` |
+| `rubyNamespacesNamed`, `rubyConstantQn`, `isRubyNamespace` | `ruby_namespaces_named`, `ruby_constant_qn`, `is_ruby_namespace` | the namespace nodes in the context's order; the qualified name |
+| `rubyMixinsOf(decl, ctx)` | `ruby_mixins_of(decl, ctx, memos)` | `Rc<RubyMixins>`: `prepended`, `included`, `extended`, `extended_when_included`, `superclass` |
+| `rubyAncestry(qn, ctx, instance, from)` | `ruby_ancestry(qn, ctx, memos, instance, from)` | `Rc<Vec<String>>`, the ancestors without repeats |
+| `rubyMethodsOf(owner, name, ctx, from)` | `ruby_methods_of(owner, name, ctx, memos, from)` | the method nodes, in the context's order |
+| `findRubyClassMethod(qn, name, ctx, from)` | `ruby_class_method_of(qn, name, ctx, memos, from)` | `Option<Rc<Node>>` |
+
+The debug step `rubyAncestry` answers each of them as JSON (the calls `testSuite`, `visible`,
+`namespacesNamed`, `constantQn`, `mixinsOf`, `ancestry`, `methodsOf` and `classMethodOf`), and
+`time:rubyAncestry` runs the same calls with the context built before the clock starts. The debug step
+builds its own index of the context's nodes by id, before the clock too (the first node of an id wins), and its
+`mixinsOf` call finds the declaration there: a call costs the same at any node count. The index is the step's
+lookup, not the reference's, and it changes no answer. A declaration's
+lines are read as the reference reads them: the context's lines when it has them, else the file's text
+split on `\r?\n` (`ruby_lines`).
+
+### The patterns
+
+Five matchers are written by hand, each beside its JavaScript source, none through the regex layer:
+
+- the suite folders, `/(?:^|\/)(?:tests?|specs?)\//`, and the code folders, `/(?:^|\/)(?:lib|app)\//`:
+  the first `test/`, `tests/`, `spec/` or `specs/` folder of a path, at its start or after a slash, and
+  whether a `lib/` or `app/` folder comes before it, up to and including the slash that closes it;
+- the superclass, `/^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/`, on the declaration's first line;
+- the opener of a concern block, `/^(\s*)included\s+do\b/`, and its closer: the reference builds
+  `new RegExp("^" + blanks + "end\\b")` for each opener, and the port compares the line with the
+  opener's own blanks, the word `end` and a word boundary;
+- the mixin line, `/^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/`.
+
+The mixin line gives a name back in one way only. Its list of names is read as far as it goes, and the
+lookahead then asks that the next unit be neither a name unit nor a `.` or a `(` after blanks. Where it
+is a `.` or a `(`, the engine gives back the last `, Name` of a list of two or more names (`include A, B.c`
+mixes in `A` alone), and a list of one name fails (`include A.new` and `include A (x)` mix in nothing).
+The port reads the longest list and does the same in `mixin_line`: it drops the last name of a list of
+two or more when a `.` or a `(` follows, and gives no match otherwise.
+
+### Its memos, and that no answer depends on their order
+
+The reference keeps four memos per context: the mixins of a declaration by its id (`RUBY_MIXINS`), the
+ancestors by instance, the run of `from` and the qualified name (`RUBY_ANCESTRY`), the owners of a method
+name (`RUBY_METHOD_OWNERS`), and the class method by the run of `from`, the qualified name and the name
+(`RUBY_CLASS_METHODS`). Each remembers a function of the context's data, so the answer to a question
+cannot depend on the questions asked before it. `RubyMemos` holds the four as `RefCell` maps and is
+`Default`; the caller owns it, and the debug step makes one for each call list, as the reference's memos
+live as long as its context. The test file asks the written models and the generated projects three
+ways (a fresh `RubyMemos` for each call, one for all calls in order, and one for all calls in reverse),
+and each way gives the reference's answers.
+
+The port keeps two more per-file reads in the same `RubyMemos`, for the same reason (a file is read once, not
+once per declaration): the file's lines (`lines_of`), and the `(start, end)` lines of its class and module
+nodes sorted by start line (`spans_of`, a stable sort). The nodes nested in a declaration are the spans between
+its first and last line, found by a binary search, and whether a line is inside one of them is one more
+search. The `included do` openers whose search found no `end` are kept by their indentation: a later opener
+with the same indentation searches a shorter stretch of the same lines up to the same limit, so it is not
+searched again.
+
+### Quirks kept
+
+- A nested class, of any language, hides its own lines from the enclosing declaration's mixin read: the
+  reference's `inNested` tests every class or module node of the file, whatever its language.
+- An `included do` whose `end` is indented differently never closes: an `extend` after it is not taken
+  into `extendedWhenIncluded`, though the lines after it still count as the class's own.
+- At most 250 names are ever seen by one ancestry, so a chain of 300 modules stops at the 250th.
+- A class written `::Name` is indexed under the name `::Name`, and `namespacesNamed('Name')` finds it
+  too; a constant written with a leading `::` in a mixin line or a superclass is looked up from the top
+  level.
+
+### How it was proven
+
+**The test file** (`__tests__/kernel-resolve-ruby-ancestry.test.ts`) runs the written models (every row
+of the mixin and superclass table, the `included do` shapes, CRLF text, a model without `getFileLines`,
+the paths of the suite table), and generated projects of 5 to 40 namespaces (300 with LF, 100 with CRLF,
+100 without `getFileLines`, seed 13) with every call each is held to. It was 17 of 17 when the port first
+landed, and 45 of 45 with the memos (`RubyMemos`); it is 76 of 76 at the final commit, the growth tests included
+(see "Growth"). The counts are from the logs of those runs.
+
+**The projects.** `scripts/resolve-ruby-ancestry-proof.mjs projects` indexes a copy of each project as the
+via-import harness does, with the route off, and reads its model: every Ruby class, module and method
+node, and the text of every `.rb` file. Its calls are: `mixinsOf` of every namespace; `namespacesNamed`
+and `ancestry` of every namespace name, with `instance` false and true, from absent and from the first
+production, test and spec file (the ones the project has); `methodsOf` of every owner and method name,
+with the same four `from`; and `classMethodOf` of every namespace with every name of the static methods
+and of the methods of the `ClassMethods` modules (300 at most, a seeded sample beyond that), from absent
+and from the first test file. The same model with CRLF texts and the same model without `getFileLines`
+are asked `mixinsOf` and `ancestry`. Each call list is one debug step, so the port's memos live for the
+whole project, as the reference's do.
+
+Eleven projects were asked this way, one process for each project's list: hanami (a framework with
+concerns), sinatra, devise, jekyll, minitest (a gem with a `test/` folder), factory_bot (a gem with a
+`spec/` folder), sidekiq, puma, rspec-core, rubocop and mastodon (an application). Each gave the same
+answers as the reference on every call, the CRLF texts and the model without `getFileLines` included:
+
+| Project | `.rb` files | Namespaces | Methods | Calls | CRLF / no `getFileLines` (`mixinsOf` and `ancestry`) | Differences |
+|---|---|---|---|---|---|---|
+| hanami | 265 | 431 | 727 | 24,690 | 1,427 / 1,427 | 0 |
+| sinatra | 147 | 269 | 836 | 56,579 | 1,789 / 1,789 | 0 |
+| devise | 197 | 361 | 679 | 45,575 | 1,951 / 1,951 | 0 |
+| jekyll | 162 | 333 | 1,042 | 50,195 | 1,497 / 1,497 | 0 |
+| minitest | 36 | 120 | 741 | 13,908 | 714 / 714 | 0 |
+| factory_bot | 135 | 127 | 314 | 4,036 | 523 / 523 | 0 |
+| sidekiq | 168 | 392 | 976 | 77,208 | 2,078 / 2,078 | 0 |
+| puma | 205 | 331 | 2,512 | 50,617 | 1,945 / 1,945 | 0 |
+| rspec-core | 233 | 466 | 1,297 | 92,477 | 2,266 / 2,266 | 0 |
+| rubocop | 1,800 | 3,696 | 8,439 | 302,934 | 10,194 / 10,194 | 0 |
+| mastodon | 3,368 | 2,503 | 8,492 | 545,472 | 16,747 / 16,747 | 0 |
+| **Total** (11) | **6,716** | **9,029** | **26,055** | **1,263,691** | | **0** |
+
+The calls by kind, over the eleven projects' main lists: `mixinsOf` 9,029, `namespacesNamed` 5,212,
+`ancestry` 32,102, `methodsOf` 79,792, `classMethodOf` 1,137,556. The two variant lists repeat
+`mixinsOf` and `ancestry` (41,131 calls each); 1,345,953 calls in all, none different.
+
+**rails is run on a sample.** Its 3,508 `.rb` files (10,854 namespaces, 7,575 of them with distinct
+names) were asked the same lists, except one: the class-method step asks 1,500 of the 7,575 qualified names,
+a seeded sample (seed 13), and the other steps ask all of them. The reference's `classMethodOf` scans every
+node of the context for each answer, so the full list (about three million calls) did not finish inside a
+5,400-second limit in an earlier run, and that run is not counted. The sampled run finished in 4,140 seconds
+with 1,200,909 calls and no difference, in its main lists and in both variants.
+
+**Planted faults.** Twelve faults were planted in the first port (one at a time, each caught or, for one,
+shown to change no answer) and fourteen in the memo port. Eleven of the first twelve were caught by the
+test file, and the twelfth changes no answer: the prefix check that a bare name is never tried is moved
+to the top of the loop, but both branches return the name, and the qualified-name check on it either
+returns the name or falls through to return it. The fourteen memo faults were each caught by two to
+seven tests and by the generated projects: a memo key that leaves out `instance`, one that leaves out
+the run of `from`, an ancestry that visits extended modules when `instance` is true, and so on. None of
+the fourteen changes no answer.
+
+**Planted faults in the reads.** Eight faults were planted in the port after its reads changed (one at a time,
+the intended copy restored and checked after each): the end filter of the nested classes dropped; a nested
+span taking the node's own end instead of the largest so far; the nested check strict on the start line; the
+`included do` search not kept by indentation; the mixin groups joined in line order, and then reversed with
+their names; one lines key for every file; the spans of every node kind. Six were caught on an answer by the
+existing tests. The `included do` search and the spans of every node kind were not, and each got a written model
+that the tests then hold (an `included do` that never closes, followed by one at another indentation that does,
+with an `extend` inside; an `include` line inside a method of the class). The test file also reads another copy
+of the reference, named by `CODEGRAPH_RUBY_ANCESTRY_REFERENCE`: with one line of that copy changed (`push` for
+`unshift` in `rubyMixinsOf`), 13 tests fail on an answer.
+
+### Growth
+
+`growth` asks four shapes at three sizes each, the reference and the port, the least of three readings
+each. A reference reading is taken on a fresh context; a size is not run for the reference when the size
+before it took over 30 seconds. An engine's steps are judged by the ratio of time to size: a step is in
+proportion when its time ratio stays under the size ratio raised to log 6 / log 4, which is a time ratio
+under 6 for 4 times the size. The shapes:
+
+- (i) one file of n classes, each `class C<i> < Base` with one `include M` line, and `mixinsOf` of every
+  class (n = 500, 2,000, 8,000);
+- (ii) a chain of n modules, each including the next (n = 50, 100, 200), and `ancestry` of the first,
+  asked 2,000 times with `from` a different file of one suite (`spec/`) each time;
+- (iii) one class of n lines that are all `included do`, with no `end`, and `mixinsOf` of the class
+  (n = 500, 2,000, 8,000);
+- (iv) one module of n nested classes of five lines each, the module's own `include` on its last line,
+  and `mixinsOf` of the module and of every class (n = 500, 2,000, 8,000).
+
+The reference is not changed. Its 4x steps in the first run are: `classes` 12.74 and 17.48, `includedDo` 5.05 and
+15.81, `nested` 15.64 and 17.37 (the second run, where it ran again: `classes` 13.02 and 17.44, `nested` 15.57 and 17.15).
+On `classes` and `nested` every step is 12.7 to 17.5, close to the square of 4 (16); `includedDo` grows more slowly at
+its first step (5.05). The port's time is below. Two runs under the heavy lock
+were taken: all four shapes, and then `classes` and `nested` again after the port's lookup of a declaration by
+id was built once per context. The reference figures are from the first run for every shape.
+
+| Shape | n | Calls | Reference, ms | Port, ms | Steps, reference | Steps, port |
+|---|---|---|---|---|---|---|
+| (i) classes | 500 / 2,000 / 8,000 | 500 / 2,000 / 8,000 | 22.4 / 285.6 / 4,991.3 | 0.61 / 2.55 / 10.73 | 12.7, 17.5 | 4.2, 4.2 |
+| (ii) chain (steps of 2x) | 50 / 100 / 200 | 2,000 each | 1.4 / 1.6 / 5.4 | 1.47 / 2.73 / 5.06 | 1.2, 3.3 | 1.9, 1.9 |
+| (iii) `included do`, no `end` | 500 / 2,000 / 8,000 | 1 | 3.8 / 19.2 / 303.0 | 0.02 / 0.08 / 0.29 | 5.1, 15.8 | 3.8, 3.8 |
+| (iv) module of nested classes | 500 / 2,000 / 8,000 | 501 / 2,001 / 8,001 | 27.9 / 435.6 / 7,567.3 | 0.77 / 2.97 / 12.55 | 15.6, 17.4 | 3.9, 4.2 |
+
+The steps are time ratios for a 4x step (for (ii), a 2x step): a step is in proportion under 6 for 4x and under
+2.45 for 2x. All answers were equal to the reference's at every size the reference ran, and every growth test
+passes: each step of the port is under ten for (i), (iii) and (iv), and under five for (ii).
+
+**The first reading of (i) and (iv).** In the first run the port's steps on (i) and (iv) from 2,000 to 8,000 were
+13.1 and 12.4, so the port grew with the square there too. The cause was the debug step's lookup of the
+declaration of each `mixinsOf` call: it scanned every node of the context, once per call, and (i) and (iv) ask
+one call per node. The lookup is now built once per context, and nothing else in the port changed; the steps
+are then 4.2 and 4.2 on (i), and 3.9 and 4.2 on (iv).
+
+**What the port keeps.** Per file, its lines and its sorted class and module spans, each read once; per
+declaration, the nested spans found by a binary search, and the `included do` openers whose search found no
+`end` by their indentation; the mixin lists are built as groups and joined once, in reverse order of lines. The
+growth of (iii), with one call, is the search of each opener for its `end`, which is now done once per indentation.
+
+**Undo checks.** Each growth test fails for its own reason when the change it measures is undone. With the old
+filter over every node of the file for each declaration put back, (i) and (iv) fail on their ratio from 2,000
+to 8,000 (17.1 and 16.4). With the search for every `included do` opener put back, (iii) fails (13.9 from 2,000
+to 8,000).
