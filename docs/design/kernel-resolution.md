@@ -723,6 +723,9 @@ not meet). `enclosingFn`'s build is the block index's plus one memo entry.
 
 - The regular-expression layer (a translator to the `regex` crate and `regress` behind one
   interface) is a separate package; the three functions here write their patterns out by hand.
+  Under `i` without `u` the layer reads non-ASCII units through a Canonicalize table per Unicode
+  version (16.0 and 17.0), and a back reference under `i` through the substitution of the
+  culprits described in `kernel-js-semantics.md` ("Tier 2"), refused where its gate says so.
 - A port that returns effects outside the reference object (a deferral queue, `rememberNode` on the
   kernel's answer) needs the record's effect list extended past the writes to the reference.
 - `iterateNodesByKind` streams by chunks through the callback; a synthesis pass over every node of a
@@ -4758,3 +4761,257 @@ growth of (iii), with one call, is the search of each opener for its `end`, whic
 filter over every node of the file for each declaration put back, (i) and (iv) fail on their ratio from 2,000
 to 8,000 (17.1 and 16.4). With the search for every `included do` opener put back, (iii) fails (13.9 from 2,000
 to 8,000).
+
+## The supertypes a type's declarations name
+
+`src/resolution/name-matcher.ts` asks the project by a type's name for four languages: Dart
+(`dartHeadOf`, `dartSupertypesOf`), Swift (`swiftHeadOf`, `swiftDeclOf`), Objective-C
+(`objcSupertypesOf`) and Scala (`scalaSupertypesOf`). The port is `resolve/named_supertypes.rs`. Its
+functions are leaves over the kernel's `Context` trait: each reads the declarations of a name, keeps no
+memo, and is answered for its own inputs. Nothing is routed, and no file under `src/` changed. The
+dispatcher (`declaredSupertypes`), which routes a type to these readers, comes with the port of the
+other languages' heads; the debug step answers its call `declared` with `"notPortedYet"` until then.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `dartHeadOf(decl, ctx)`, `dartSupertypesOf(name, ctx)` | `dart_head_of`, `dart_head_in`, `dart_supertypes_of` | `{supers, extension}`; the names in order, repeats kept |
+| `swiftHeadOf(decl, ctx)`, `swiftDeclOf(name, ctx)` | `swift_head_of`, `swift_head_in`, `swift_decl_of` | `{supers, extension}`; `{supers, projectType}` or `NotAnswered` |
+| `objcSupertypesOf(name, ctx)` | `objc_supertypes_of`, `objc_super_in` | the superclass of each `class` declaration, once each, then the system row; or `NotAnswered` |
+| `scalaSupertypesOf(name, ctx)` | `scala_supers_in`, `scala_supertypes_of` | the names in order, without the type's own name, `with` or `derives` |
+
+The debug step `namedSupertypes` answers the calls `dartHead`, `dartSupers`, `swiftHead`, `swiftDecl`,
+`objcSupers` and `scalaSupers`; `time:namedSupertypes` runs them with the context built before the clock
+starts. Two binary-frame steps, `dartHeadLines` and `scalaSupersLines` (and `swiftHeadLines`,
+`objcSuperLines`), answer one declaration's head or superclass from its lines, each text carried as UTF-16
+units, so a lone surrogate reaches the readers. A declaration's lines are read as the reference reads them:
+the context's lines when it has them, else the file's text split on `\r?\n` (Dart, Swift, Scala), or on
+`\n` alone (Objective-C, where a `\r` stays at a line's end).
+
+### The quirks the port keeps
+
+- `mixin` and `extension` are Dart kinds the reference lists in `DART_TYPE_KINDS`. No node carries
+  either kind today (the engine extracts a Dart mixin or extension as a `class`, and the kind list has
+  neither), so the port keeps both strings and no fault is planted for them.
+- Twelve names every JavaScript object inherits (`constructor`, `toString`, `__proto__` and ten more)
+  are read by the reference from plain objects. For Swift the reference throws; for Objective-C it puts a
+  value that is no name into its list. The port answers `NotAnswered` (`"notAnswered"` on the debug step)
+  exactly there, and answers the superclasses it finds for them as it does for any other name.
+- The line limits: a Dart head reads 41 lines from its start, a Swift head 21, a Scala head 13. An
+  Objective-C declaration has no limit: its superclass is the first `@interface` line of its span, and a
+  span of any length is read to its end.
+- The Objective-C lines are split on `\n` alone, so a `\r` at a line's end stays in the line; the
+  superclass name stops before it, and the answer does not change.
+
+### What is held to the reference
+
+Every comparison is an answer as JSON, reference against port, through the debug step on a data context.
+The test file holds the written rows of each language's table (Dart 18, Scala 14, Swift heads 23, Swift
+declarations 9, Objective-C 15), the written models of the quirks above, generated projects of each
+language (300 with LF, 100 with CRLF and 100 without `getFileLines`, seed 15 and 17), and 100,000 generated
+heads per leaf step (seed 16 for Dart and Scala, seed 18 for Swift and Objective-C), with lone surrogates,
+NULs, U+2028 and lone carriage returns among their units.
+
+The real projects are indexed by the engine in a temporary copy, and every node of the four languages is
+asked as the reference asks it: each type node's head, and each name a node of each language carries, as
+written, with CRLF texts, and without `getFileLines`. The sweep ran on six projects per language:
+
+| Language | Projects | Calls compared (three variants) | Differences |
+|---|---|---|---|
+| Dart | dio, flame, get_it, http, provider, riverpod | 104,229 Dart calls, 402 Objective-C and 348 Swift | 0 |
+| Swift | Kingfisher, RxSwift, SnapKit, swift-argument-parser, swift-nio, vapor | 94,878 Swift calls, 426 Objective-C | 0 |
+| Objective-C | IGListKit, MBProgressHUD, Masonry, ReactiveObjC, fmdb, pop | 14,169 Objective-C calls, 2,238 Swift | 0 |
+| Scala | cats, circe, fs2, scalafmt, scopt, upickle | 56,016 Scala calls | 0 |
+
+### The planted faults
+
+For the Dart and Scala readers, twenty-one faults were planted in the readers, the walks, the matchers and
+the line windows, one at a time; each made at least one test fail on an answer. The mixin kind is not planted
+(see above). For the Swift and Objective-C readers, nineteen faults were planted, one at a time. Eighteen
+made at least one test fail on an answer. One does not change an answer: reading the file split on
+`\r?\n` where the port splits on `\n` alone, because the superclass name stops before the `\r` and the
+line count is the same. One fault (the Objective-C table consulted by a Swift name) was
+replaced by one that changes an answer: the Objective-C table is never consulted, so `UIButton` answers
+nothing.
+
+### Growth
+
+The port's time is linear in the input, and each step of a 4x size is judged against a ratio under eight.
+Shapes: `one`, n one-line declarations of different names in one file, each asked; `same`, one name in n
+files, asked; `head`, one declaration whose head is n lines, its name asked 2,000 times. Times are the
+least of three readings, in milliseconds, on the strict heavy ticket:
+
+| Language | Shape | 500 | 2,000 | 8,000 | Port step ratios | Reference step ratios |
+|---|---|---|---|---|---|---|
+| Dart | one | 0.43 | 1.71 | 6.85 | 4.00, 4.02 | 11.51, 15.73 |
+| Dart | same | 0.45 | 1.83 | 7.35 | 4.04, 4.02 | 1.96, 4.17 |
+| Dart | head | 4.25 | 4.32 | 4.46 | 1.02, 1.03 | 1.71, 2.62 |
+| Swift | one | 0.45 | 1.81 | 7.15 | 4.04, 3.95 | 13.06, 15.69 |
+| Swift | same | 0.45 | 1.78 | 7.20 | 3.98, 4.05 | 3.92, 3.82 |
+| Swift | head | 2.49 | 2.53 | 2.65 | 1.02, 1.05 | 0.70, 2.49 |
+| Objective-C | one | 0.35 | 1.37 | 5.55 | 3.95, 4.05 | 15.61, 16.15 |
+| Objective-C | same | 0.38 | 1.51 | 6.17 | 3.99, 4.08 | 4.09, 4.04 |
+| Objective-C | head | 0.57 | 0.60 | 0.74 | 1.05, 1.23 | 1.75, 2.25 |
+| Scala | one | 2.03 | 8.46 | 35.05 | 4.16, 4.14 | 11.06, 14.03 |
+| Scala | same | 0.43 | 1.71 | 7.03 | 3.94, 4.11 | 4.07, 4.35 |
+| Scala | head | 3.21 | 3.27 | 3.37 | 1.02, 1.03 | 1.57, 2.27 |
+
+The reference is quadratic in shape `one`: each of its calls filters every node of the context. The port
+answers the same calls with an index, so its time follows the input. Shape `head` is flat in the port at
+every size, because a head is read only to its line limit; the reference reads its whole span. The
+largest port time, 35 ms, is well under the three-second bound.
+
+Two faults were planted to show that the growth tests can fail, each measured under the strict ticket and
+restored before the next. The growth tests run the intended port at 500, 2,000, 8,000, 32,000 and 128,000
+lines, in increasing order. Each step is held under eight (four times the size takes at most eight times as
+long), and a size whose least reading is over three seconds fails at once, with no larger size measured. The
+intended port's steps are 3.91 to 4.76 up to 128,000 for all four languages and both shapes.
+
+The first fault reads every line of the file at the top of each head reader. It fails shape one for Dart
+(steps 4.70, 9.46, 14.85, 14.98; 5,609 ms at 128,000), Swift (4.42, 9.09, 12.66, 15.01; 4,887 ms) and Scala
+(4.16, 5.20, 7.75, 12.10; 5,722 ms), and passes shape same. Scala's head reader grows more slowly, so its
+steps stay under eight until 128,000, where the bound catches it. A Dart shape-one test on this fault fails in
+3.4 seconds of test time, so a regression of this kind ends within a minute.
+
+The second asks a name's nodes again inside the loop over its declarations. It fails shape same for all four
+languages: Dart (steps 10.37, 22.62, 9.77, 64.06), Scala (13.19, 17.95, 9.68, 58.81), Swift (13.79, 16.76,
+12.02, 50.02), and Objective-C (15.71, 16.65, 10.93, then 3,388 ms at 32,000, over the bound).
+
+## Rust's module system, part one (the leaves)
+
+The first of three packages cut from the closure of `isRustNameInScope` (name-matcher.ts): the functions
+of the closure that call nothing not yet ported. `rust_modules.rs` ports them statement for statement, and
+`rustModules` (`json:rustModules`, `time:rustModules`) answers each on one input, through the debug step only.
+Nothing is routed: `RESOLVE` and `kernel-route.ts` are unchanged, and the route's timing is unchanged with it.
+
+**What is ported.** From `frameworks/cargo-workspace.ts`: `GLOB_CHARS`, `SKIP_DIRS`, `MAX_GLOB_WALK_DEPTH`,
+`getSection`, `extractQuotedValues`, `getArrayValue`, `parseTargetPaths`, `addCrateAlias`, `cleanPath`. From
+`name-matcher.ts`: `rustModuleDir`, `rustModuleName`, `rustJoin`, `rustParentDir`, `rustManifestDependencies`,
+`rustCrateDirOf` (with the crate graph's `fileCrate` kept), `rustUseTreeBindings`, `rustCodeBraces`,
+`isRustMacroBrace`, `rustBlockAt`, `rustBraceDepth`, `rustHasInlineModules`, `rustAttributesBefore`,
+`rustWalkKey`, `rustCfgChoice`, `rustEnumVariants`, `declaresRustVariant`, `rustImplLineAt`, `rustWrittenBare`,
+`isRustAssocBinding`, `rustQualifiedSelf`, `parseRustImplHeader`, and the constants `RUST_PRELUDE`,
+`RUST_STD_ROOTS`, `RUST_MODULE_ITEM_KINDS`, `RUST_ASSOCIATED_KINDS`, `RUST_MOD_DECL`.
+
+**What was reused.** The JavaScript string and regular-expression layer throughout: `jstext` (white space,
+`trim`, word and boundary tests, line terminators), `jspath::posix` (`basename`, `dirname`, `join`), `jsre` for
+every pattern (the reference's own source, kept beside each use), the `strip` step protocol (`steps`, `In`,
+`json_units`, `json_ints`), `node` and `data_context` for the context readers, and `context::Context`.
+`escapeRegExp` is not ported: the reference uses it to build a literal pattern, and the port matches the
+literal.
+
+**The memos.** The reference keeps `WeakMap<ResolutionContext, …>` constants. `Memo<K, V>` keeps a value under
+(session, key) and drops everything when the epoch moves, as `clearCaches()` does; `RustMemos` holds the
+memos whose value types this part states (RUST_CRATES, RUST_DEPENDENCIES, RUST_CRATE_GRAPHS, RUST_IMPL_HEADERS,
+RUST_SCOPED_REFS, RUST_FILES_BY_DIR). The memo constants left for parts two and three, each with the reference function that fills it: `RUST_PATH_DECLS` (`rustPathDeclsIn`), `RUST_PATH_LOADS` (`rustPathLoads`), `RUST_PATH_LOADERS` (`rustPathLoaders`), `NO_RUST_PATH_DECLS` (the shared empty answer of `rustReadPathDecls`, `rustPathDeclsIn` and `rustPathLoaders`), `RUST_USE_ITEMS` (`rustUseItems`), `RUST_VISIBLE_ITEMS` (`rustUseItemsAt`) and `RUST_GLOB_ITEMS` (`rustGlobItems`). Also left: `RUST_USES`, and `lastRustNameRead`, a `let` in the reference. The reference clears all of them in `clearNameMatcherMemos`; the port does not yet hold any of them.
+
+**How it was proven.** The reference is the TypeScript source, cut out by name and transpiled as the build
+compiles it (`scripts/resolve-rust-modules-lib.mjs`); every answer is canonical JSON text on both sides. Written
+cases cover each parser on the shapes the task names. Generated cases (seeded, `scripts/resolve-rust-modules-proof.mjs
+generated`) draw Rust texts, Cargo manifests, module lists, blocks, nodes and contexts from the generator's own
+alphabets; a generator that rarely reached a branch was reworked until each step's answers were varied.
+Real projects are read, never copied or indexed: each Rust file's names, braces, attributes, `use` trees, `impl`
+headers and lines, each manifest's sections, members and dependencies (`projects` mode). The growth of the four
+scanners is timed on 500, 2,000, 8,000 and 32,000 lines (`growth` mode and the test file's growth test, off
+Windows, under a strict heavy ticket).
+
+**Faults planted** (each fails a test; the file is restored from a pristine copy and compared after each one): a brace inside a string counted (fault 1: the string branch of the brace scanner no longer skips the string); `#[path …]` ignored; a cfg choice reversed; a renamed dependency read by its key; a memo kept across an epoch; and a whole-file read per call in the `rustBlockAt` step (fault 6). Faults 1 to 5 each made the module's Rust unit tests fail (cargo test rc 101, restored identical). Fault 6 is caught by the growth test under a heavy ticket: `rustBlockAt` read 0.02, 0.38, 5.84 and 92.67 ms at 500, 2,000, 8,000 and 32,000 lines, and the test's bound (8 times the last, with a 0.5 ms floor) failed at 8,000 lines; the file was restored identical.
+
+**Results.** On the final module (H4, after the helper reuse and the impl-line reader):
+
+- Generated cases: 3,000 seeded inputs for each of the 36 steps, 93,005 answers, 0 differences (`logs/h4-generated-3000.log`).
+- Real projects, read only (axum 309 Rust files, clap 337, regex 227, rustfmt 1,019, serde 208, syn 133): 351,628 answers, 0 differences.
+- Fuzzes of 200,000 random texts each, over the characters each scanner branches on: braces 0 differences; use trees 0 differences.
+- Rust unit tests of the module: 12 passed, 1 ignored (the benchmark `bench_bare`). Full kernel `cargo test --release`: 461 passed, 0 failed, 1 ignored (`logs/h4-cargo-full.log`).
+- The test file (31 tests) passed 31 of 31 under a light job (`logs/h4-test-file.log`). The strict heavy runs are waived for this package.
+- Growth, port in the test's own timing (the kernel's round trip and the reference's canonical JSON on both sides): `rustCodeBraces` 0.21, 0.21, 0.75 and 3.53 ms at 500, 2,000, 8,000 and 32,000 lines (step ratios 0.97, 3.65, 4.71); `rustBlockAt` step ratios 1.57, 3.28, 3.49; `rustUseTreeBindings` 0.70, 2.82, 10.98 and 43.18 ms against the reference's 1.06, 3.28, 7.78 and 45.02 (step ratios 4.01, 3.89, 3.93); `rustAttributesBefore` stays under 0.05 ms, below the bound's floor.
+- Bench, the Rust function alone against the reference function alone on the same texts (`bench_bare`, least of three): `rustCodeBraces` 0.02, 0.07, 0.27 and 1.07 ms against 0.13, 0.23, 0.73 and 3.37 ms; `rustUseTreeBindings` 0.24, 0.93, 3.74 and 15.12 ms against 0.59, 1.24, 4.66 and 26.45 ms. The port is faster than the reference on both at every size.
+- Reader of an impl header's line (`rust_impl_line_at`, 2,000 calls per size, `logs/h4-impl-line-growth.log`): 1.01, 2.32, 2.37 and 2.35 ms at 500, 2,000, 8,000 and 32,000 lines. The first version copied the file's lines on every call and grew with the file: 20.97, 89.79, 342.42 and 1,370.46 ms on the same run, where the growth test fails (`logs/h4-impl-line-growth-OLD.log`). The reader now uses the context's own line table and scans back from the query line only as far as the nearest header.
+- Per-call cost of `find` (`logs/h4-find-per-call.log`: 2,000 calls per size, each searching a text of that many lines for a pattern that never matches): 5.76, 19.93, 79.27 and 311.10 ms at 500, 2,000, 8,000 and 32,000 lines. Each `find` builds its text's search form, so its cost grows with the text it is given. No caller passes a file-sized text: the brace scanner's windows are 12 units, the other callers pass one line, one field or one path, and `rust_mod_decls` builds its text once. The doc comment on `find` says so.
+- Helpers: the port uses the kernel's own `json_units` and `json_ints` (`resolve/strip.rs`) and `find_units` (`preparse/ccpp.rs`) in place of local copies. The two split functions stay, because the Dart splitters are methods on their own line table, not slice helpers.
+- Each of the 26 patterns carries a line comment above it with its JavaScript source and flags, and the reference file it comes from (`name-matcher.ts` or `cargo-workspace.ts`); a script checked each one against the reference literal.
+- Kernel vitest, the whole `__tests__/kernel-` set, light job (`logs/h4-kernel-vitest.log`): 47 files passed, 3,490 tests passed, 4 skipped, 0 failed.
+
+**The earlier growth result, and its cause.** A light run had shown `rustCodeBraces` growing 10.5, 15.0 and 14.9 times per four times the lines. The reference grew linearly on the same texts (0.13, 0.24, 0.92 and 3.79 ms). The cause was in the shared regex layer: `JsText::ascii()` re-checked the whole text's UTF-8 on every search, and a scan that searches once per match paid for the whole text each time. The fix is its own commit, `c9145fa8`, which also carries the growth test for that layer (before: 0.80, 8.57, 153.64 and 2,428.25 ms, the test fails; after: 0.12, 0.47, 1.33 and 5.48 ms). The brace scanner was also rewritten by hand, since a regex search per match cost more than the scan itself. The use-tree scanner was rewritten the same way after the bare benchmark showed it slower than the reference.
+
+**Not in this package:** routing (`RESOLVE` is unchanged, and nothing reads these functions from the route yet), and the three parts that come after this one.
+
+## The name matcher's shared predicates, second half
+
+The second half of name-matcher.ts's shared core: the predicates and small matchers that every language's
+references run (`codegraph-kernel/src/resolve/nm_core_b.rs`). Nothing is routed: no TypeScript function calls
+these yet. Later Rust code calls them, and each is proven against its reference through the debug step
+`json:nmCoreB` (`scripts/resolve-name-matcher-core-b-lib.mjs`, `scripts/resolve-name-matcher-core-b-cases.mjs`, `scripts/resolve-name-matcher-core-b-written.mjs`,
+`scripts/resolve-name-matcher-core-b-proof.mjs`, `scripts/resolve-name-matcher-core-b-projects.mjs`, `__tests__/kernel-resolve-name-matcher-core-b.test.ts`).
+
+**Ported: 45 units.** `isDartChainLink`, `isDartMemberRead`, `isDartAnnotation`, `isUnnamedTestDouble`,
+`receiverLink`, `stdMethodNames`, `isStdMethodName`, `dartExtensionDecl`, `isDartUnnamedExtensionMember`,
+`isKotlinNumberBitwise`, `isVbScopedCall`, `isVbUnqualifiedName`, `phpSelfReceiver`, `rustNameSets`,
+`withoutImportNodes`, `callableNodes`, `endsAtScopeBoundary`, `isMethodOwnerKind`, `lastQualifiedSegment`,
+`isPathHolder`, `literalPlaceOf`, `objectLiteralOwnerOf`, `cppSpecializationPool`, `cppQualifierSpecializationPool`,
+`isUndeclaredTypeName`, `getInferScanStates`, `memoPatterns`, `anyReceiverPatterns`, `enclosingScopeStartLine`,
+`latestAround`, `isForeignReceiverSelfLoop`, `isPythonImportStatementModule`, `preferGoBuildTwin`,
+`rustChainedCallByName`, `rubyMethodsOfKindFirst`, `isUnresolvedJsMemberCall`, `namesExternalType`, `flatWord`,
+`splitCamelCase`, `pathProximityFromDirs`, `computePathProximity`, `isDecisiveSameFileMatch`, `sharedDirDepth`,
+`closestCopy`, `isReceiverLessSolidityCall`.
+
+**Not ported: seven units**, for a later port with their larger helpers. Each line names the helpers it needs
+that are not ported (sizes in lines):
+- `matchGoIndexedCall`: `goReceiverChainType` (84), `goChainLinks` (52).
+- `matchGoChainedCall`: `goReceiverChainType` (84), `goChainLinks` (52).
+- `matchGoBuiltinReceiverCall`: `goScopeIndex`, which reaches `readGoScopes` (114); ported only in the Go scopes port, not yet in this tree.
+- `matchJsStoreBindingCall`: `matchDestructuredStoreCall` (47), `matchSelectedStoreCall` (40).
+- `retargetSelfOverload`: `swiftOverloadForClosure` (53).
+- `isOutsideJsLocal`: `jsCodeWordSites` (44), reached through `jsFunctionLocalScope`.
+- `isKotlinSupertypeVisible`: `kotlinLambdaReceiver` (41), reached through `kotlinHierarchyAt`.
+
+**Helpers ported** (each under 40 lines, reached by the 45 units): `isReceiverLessDartCall`, `hasNoReceiverOnLine`
+(its memo dropped: the answer depends on the reference and the line only), `readNoReceiverOnLine`, the std-name
+sets, `literalPlaceOf`'s block reader (`holderExtent`, `readJsBlocks`, `jsOffset`, `jsBlockAt`), the C++
+template-argument readers (`cppTemplateArgumentsAfter`, `cppTemplateArgumentsEnd`, `splitCppTopLevel`,
+`cppTemplateArgumentKey`), the C++ template-parameter chain of cpp-type-aliases.ts (`cppTemplateParameters`,
+`collectTemplateHeader`, `addTemplateParameter`, `stripCppTemplateArguments`), the C# attribute and extension
+readers (`csharpPastAttributes`, `csharpDeclarationSource`, `isCsharpExtensionMethod`, `isCsharpExtensionElementCall`),
+Go's package clause and build constraints (`goPackageClause`, `goFileConstraint`, `goParseBuildExpr`,
+`goParsePlusBuild`, `goBuildTagHolds`, `GO_BUILD_TARGETS`), `enclosingScopeStartLine`'s `latestAround`, and the
+Kotlin, VB and PHP tables. The reference's own memos keyed by node, ref or file are not kept: each answer is a
+function of its inputs, so a fresh computation gives the same answer. Two are state, not cache:
+`getInferScanStates` keeps its map in the context's file memo, and `memoPatterns` keeps the reference's FIFO
+cap of 8,192 keys in a thread-local cache.
+
+**Reused from main**: the regular expressions of `jsre`, the JavaScript string helpers of `jsstring` and
+`jstext`, `strip` (`stripCommentsForRegex`, `blankStringContents`), `nodes_around` (`nodesAroundLine`),
+`jspath::posix` (`basename`, `dirname`), the DataContext and the `Context` seam.
+
+**Proof.**
+- Written cases: 326 over the 45 units, at least four each (CRLF texts, non-ASCII names, a file without the line,
+  a receiver on the line above, a Go build constraint, a Rust chain, a Dart extension, C++ template arguments
+  written with `->`): zero differences on the clean build.
+- Generated cases: 3,000 seeded inputs a unit, 135,000 in all, from generated projects of files, nodes and
+  references drawn from the shapes each unit reads, with the language each unit reads forced most of the time and
+  the references written as the calls of the text: zero differences on the clean build.
+- Real projects: the index of each project in its own copy, its real text, nodes and every call written in its
+  files. Thirteen projects (chi, Slim, guzzle, Twig, gson, junit4, zap, requests, black, hono, zod, Dapper, moshi),
+  4,650 cases each over the 31 units those inputs reach (the other 14 take a pattern list, a path or a text, and the
+  generated cases hold them): 60,450 cases, zero differences. The run prints one line per unit with its cases,
+  differences and true answers.
+- Rust unit tests: seven on the units of more than 20 lines and the memo cap, with expectations read off the
+  reference. The whole kernel, `cargo test --release`: 460 passed, 0 failed.
+- Growth, one case on a file of 500 to 128,000 lines, the median of five, under a strict heavy ticket: 19 units
+  (the ones that read a file's text or a list that grows with the project). Each step is between 3.38 and 4.87
+  times the last, and the largest time is 131.41 ms (`cppSpecializationPool` at 128,000 lines).
+  `cppSpecializationPool` was quadratic in the lines first (the file's lines were copied on every call); the lines
+  are shared now.
+- Planted faults: ten, one at a time, each build refused by the written proof, the generated proof, or (fault 10,
+  whole-line scan per call) the growth check. Each of the ten was refused in the final run.
+  The faults: a Dart receiver test inverted; a receiver test inverted in the no-receiver reader; camel case without
+  the acronym boundary; a Go build tag holding for iOS; latest-around ties broken the other way; a template argument
+  end not refusing `->`; the Dart extension's named test inverted; a closest-copy tie kept as unique; a shared
+  directory depth one short; and a whole-line scan per call. Fault 6 (`->`) was not refused by the first set of
+  cases; the written rows and the generator's C++ shapes now refuse it on both proofs. Fault 1 was missed by the first
+  generated run (no Dart answer was true in 3,000 cases); the generator now forces the language each unit reads.
+  Faults 4, 8 and 10 were also missed by earlier runs and are refused by the final run.
+
+**Two findings in the harness, not in the port.** Identity: the reference compares a node with the candidates
+by object, a case carries JSON, so a case gives the best node as the list's own object when the list holds it.
+Sets: the std-name list of Rust copied from the reference carried a comment's apostrophe as a name; the
+generator reads the sets without their comments.

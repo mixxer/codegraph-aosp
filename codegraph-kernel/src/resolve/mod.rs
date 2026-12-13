@@ -49,9 +49,15 @@ pub mod python_modules;
 // extractReExports): leaves a later port reaches through the context.
 pub mod import_mappings;
 
+// Rust's module system, part one: the leaves of name-matcher.ts and cargo-workspace.ts.
+pub mod rust_modules;
+
 // Rust scopes (rust-scopes.ts, RES-7): a Rust file read into its scopes and bindings, the leaf
 // the name matcher's Rust rules read; a later port calls it from Rust.
 pub mod rust_scopes;
+
+// The name matcher's shared predicates, second half (name-matcher.ts: the predicates and small matchers of its second half).
+pub mod nm_core_b;
 
 // resolveViaImport (RES-5): a reference through the imports of its file, with
 // what a module exports, Python's and the JVM's branches, the repository's own
@@ -74,6 +80,7 @@ pub mod go_scopes;
 // goTypePositionTarget (name-matcher.ts): the Go type position gate, with the closure it calls.
 pub mod go_type_positions;
 pub mod head_supertypes;
+pub mod named_supertypes;
 
 // The seam gates: type-parameters.ts, override-parameters.ts,
 // python-overloads.ts and swift-type-visibility.ts, with the gate form of the
@@ -358,9 +365,15 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     use json::Json;
     // A module's own steps, one line a module (`None`: not a name it knows).
     if let Some(out) = ruby_ancestry::debug_step(name, text, arg) { return out; }
+    if let Some(out) = named_supertypes::debug_step(name, text, arg) { return out; }
     if let Some(out) = strip::debug_step(name, text, arg) { return out; }
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
+    // Rust's module system, part one: its steps take `json:rustModules` before python_modules, which takes every `json:` name.
+    if let Some(out) = rust_modules::debug_step(name, text, arg) { return out; }
+    // The name matcher's shared core, part 1b (json:nmCoreB takes every case before python_modules).
+    // The name matcher's shared predicates, second half (json:nmCoreB takes every case before python_modules).
+    if let Some(out) = nm_core_b::debug_step(name, text, arg) { return out; }
     // The seam gates' readers (before python_modules, which takes every `json:` name it is handed).
     if let Some(out) = type_parameters::debug_step(name, text, arg) { return out; }
     if let Some(out) = override_parameters::debug_step(name, text, arg) { return out; }
@@ -455,6 +468,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
         return r;
     }
     if let Some(r) = head_supertypes::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = named_supertypes::debug_step_on(name, data, arg) {
         return r;
     }
     if let Some(r) = pascal_steps::debug_step(name, data, arg) {
