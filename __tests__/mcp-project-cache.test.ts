@@ -140,18 +140,18 @@ it.each(['worker read', 'initial catch-up'] as const)('drains an explicit projec
   try {
     const during = await h.executeReadTool('codegraph_search', args);
     expect(during.isError).not.toBe(true);
-    expect(JSON.stringify(during.content)).toContain('rebuild is in progress');
+    expect(JSON.stringify(during.content)).toContain('index is being built right now');
     expect(release).not.toHaveBeenCalledWith(original);
     const other = await h.execute('codegraph_search', { projectPath: sibling, query: 'anything' });
     expect(other.isError).not.toBe(true);
-    expect(JSON.stringify(other.content)).not.toContain('rebuild is in progress');
+    expect(JSON.stringify(other.content)).not.toContain('index is being built right now');
   } finally {
     resume();
     await draining;
   }
   expect(release).toHaveBeenCalledExactlyOnceWith(original);
   const old = await read;
-  expect(JSON.stringify(old.content)).toContain(phase === 'worker read' ? 'beforeRebuild' : 'rebuild is in progress');
+  expect(JSON.stringify(old.content)).toContain(phase === 'worker read' ? 'beforeRebuild' : 'index is being built right now');
   fs.unlinkSync(path.join(projectPath, 'before.ts'));
   fs.writeFileSync(path.join(projectPath, 'after.ts'), 'export function afterRebuild() {}');
   const fresh = CodeGraph.openSync(projectPath);
