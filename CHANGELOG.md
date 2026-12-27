@@ -66,6 +66,14 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- `codegraph uninit` now asks you to retry if another process is building or updating the project index.
+- Checking MCP status during an index rebuild no longer interrupts the rebuild.
+- `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
+- When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
+- Refreshing agent settings now continues with other agents when one configuration cannot be read.
+- The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
+- The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.
+- Updating agent settings during installation now leaves existing neighboring files intact.
 - When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
 - If the session updating the index closes, another session on the same project can take over automatic updates.
 - Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
@@ -113,6 +121,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Luau function signatures no longer show a comment as the return type (re-index such projects to pick it up).
 - Indexing PHP no longer fails with “Maximum call stack size exceeded” when classes in one file use different capitalization for the same method name and a call targets a class without that method.
 - Indexing no longer fails on calls inside Kotlin types or their extensions when the type name matches a built-in JavaScript property (re-index such projects to pick it up).
+- A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
+- Looking up a function again right after an edit no longer shows another function’s code under its name.
+- Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
 
 #### Android/AOSP fork
 
