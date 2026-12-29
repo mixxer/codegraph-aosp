@@ -232,7 +232,8 @@ export class ResolverPool {
     frameworks?: readonly string[],
     worth?: number,
     beforeStart?: () => void,
-    moduleConfigFiles?: Set<string>
+    moduleConfigFiles?: Set<string>,
+    useIndexedShopifyOwners = false,
   ): ResolverPool | null {
     if (process.env.CODEGRAPH_NO_PARALLEL_RESOLVE === '1') return null;
     const workerScript = path.join(__dirname, 'resolver-worker.js');
@@ -260,7 +261,7 @@ export class ResolverPool {
     if (size === null) return null;
     beforeStart?.();
     try {
-      return new ResolverPool(workerScript, dbPath, projectRoot, size, frameworks, moduleConfigFiles);
+      return new ResolverPool(workerScript, dbPath, projectRoot, size, frameworks, moduleConfigFiles, useIndexedShopifyOwners);
     } catch {
       return null;
     }
@@ -271,8 +272,9 @@ export class ResolverPool {
     dbPath: string,
     projectRoot: string,
     size: number,
-    frameworks?: readonly string[],
-    moduleConfigFiles?: Set<string>
+    frameworks: readonly string[] | undefined,
+    moduleConfigFiles: Set<string> | undefined,
+    useIndexedShopifyOwners: boolean,
   ) {
     for (let i = 0; i < size; i++) {
       const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
@@ -295,6 +297,7 @@ export class ResolverPool {
         edges?: Edge[];
         ms?: number;
         moduleConfigFiles?: string[];
+        deniedReadPaths?: string[];
       } & Partial<ChunkResult>) => {
         // Config reads belong to the whole run. A speculative chunk can be
         // retried on warm workers, and synthesis passes can share their caches.
@@ -304,6 +307,9 @@ export class ResolverPool {
         if (msg.type === 'ready') {
           readyResolve();
         } else if (msg.type === 'result' && msg.id !== undefined) {
+          // Keep the read evidence even if the writer discards this batch
+          // and a replay uses the worker's cached failed read.
+          if (msg.deniedReadPaths) this.onReadDenials?.(msg.deniedReadPaths);
           pw.busy--;
           const waiter = this.waiters.get(msg.id);
           this.waiters.delete(msg.id);
@@ -348,7 +354,7 @@ export class ResolverPool {
         // (Gone before it said ready, it never will. Once it has, this does nothing.)
         readyReject(this.failed ?? new Error('resolver worker exited before it was ready'));
       });
-      worker.postMessage({ type: 'open', dbPath, projectRoot, frameworks });
+      worker.postMessage({ type: 'open', dbPath, projectRoot, frameworks, useIndexedShopifyOwners });
       this.workers.push(pw);
     }
   }
@@ -369,6 +375,12 @@ export class ResolverPool {
   /** Give every worker what the main thread read from the whole project, ahead of any reference it is sent. */
   shareScans(scans: ProjectScans): void {
     for (const pw of this.workers) pw.worker.postMessage({ type: 'scans', scans });
+  }
+
+  private onReadDenials?: (files: readonly string[]) => void;
+
+  reportReadDenials(handler: (files: readonly string[]) => void): void {
+    this.onReadDenials = handler;
   }
 
   /** Number of workers — how many passes the synthesis fan-out keeps in flight. */

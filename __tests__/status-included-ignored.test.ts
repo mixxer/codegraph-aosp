@@ -68,6 +68,15 @@ describe('status sees changes to gitignored source that `include` brings in (#30
     expect(changes.modified).toEqual([]);
   });
 
+  it('removes an ignored included source replaced by a directory', async () => {
+    fs.unlinkSync(path.join(dir, 'local/A.java'));
+    fs.mkdirSync(path.join(dir, 'local/A.java'));
+    expect(cg!.getChangedFiles()).toEqual({ added: [], modified: [], removed: ['local/A.java'] });
+    await cg!.sync();
+    expect(cg!.getFile('local/A.java')).toBeNull();
+    expect(cg!.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
+  });
+
   it('agrees with sync: once a sync has run, nothing is pending', async () => {
     write('local/A.java', 'package local;\npublic class A {\n  public int three() { return 3; }\n}\n');
     write('local/B.java', 'package local;\npublic class B {}\n');

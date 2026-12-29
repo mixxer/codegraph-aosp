@@ -757,7 +757,7 @@ export class CodeGraph {
         if (freshDb) this.db.beginBulkParseLoad();
         let result: IndexResult;
         try {
-          result = await this.orchestrator.indexAll(
+          const index = () => this.orchestrator.indexAll(
             options.onProgress,
             options.signal,
             options.verbose,
@@ -767,6 +767,7 @@ export class CodeGraph {
             // edge snapshots) and delete, which belongs on one thread.
             freshDb ? { dbPath: this.db.getPath(), fastInit } : null
           );
+          result = freshDb ? await index() : await this.orchestrator.trackReindexedTemplates(index);
         } finally {
           if (freshDb) {
             const tIdx = Date.now();
@@ -803,6 +804,13 @@ export class CodeGraph {
 
         // Resolve references to create call/import/extends edges
         if (result.success && result.filesIndexed > 0) {
+          // A marker can disappear after parsing and still have an indexed
+          // file row. Record the confirmed owners before resolution so both
+          // the main resolver and its workers use the same owners as sync.
+          // If resolution stops, pending references remain for sync to retry.
+          const shopifyOwners = freshDb ? this.orchestrator.snapshotShopifyOwners() : undefined;
+          if (shopifyOwners?.size) this.orchestrator.saveShopifyOwners(shopifyOwners);
+          this.resolver.useIndexedShopifyJsonOwners(!freshDb || Boolean(shopifyOwners?.size));
           // Get count without loading all refs into memory
           const unresolvedCount = this.queries.getUnresolvedReferencesCount();
 
@@ -983,6 +991,7 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
+        this.builtResolver?.useIndexedShopifyJsonOwners(false);
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
         // the error path the WAL may still be large; correctness is unchanged
@@ -1025,7 +1034,8 @@ export class CodeGraph {
         // are stored, as indexAll and sync hold it: returned unawaited, the
         // promise left the `try` at once and the `finally` let the lock go as
         // soon as indexing started, so another process could write meanwhile.
-        return await this.orchestrator.indexFiles(filePaths).finally(() => this.resolver.clearCaches());
+        return await this.orchestrator.trackReindexedTemplates(() => this.orchestrator.indexFiles(filePaths))
+          .finally(() => this.resolver.clearCaches());
       } finally {
         this.fileLock.release();
       }
@@ -1258,6 +1268,10 @@ export class CodeGraph {
       }
       let syncComplete = false;
       try {
+        this.resolver.trackSyncCallerReadDenials(
+          (filePath) => this.orchestrator.deferProbedCallerRebind(filePath),
+          (files) => this.orchestrator.persistCallerRecovery(files)
+        );
         // Captured BEFORE the sync runs: the sync's own incremental writes
         // populate vocab rows for the files it touches, so an end-of-sync
         // emptiness check would see "non-empty" and skip the backfill forever,
@@ -1308,6 +1322,8 @@ export class CodeGraph {
             shouldRetry: (filePath) => !refreshSynthesis && retrySynthesisPaths.has(filePath),
             onReadable: requestSynthesis,
           });
+
+        this.resolver.useIndexedShopifyJsonOwners(true);
 
         // Frameworks detected again because what detection read changed: the
         // passes below use the new set (#2516).
@@ -1405,7 +1421,14 @@ export class CodeGraph {
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;
-            for (const language of moduleConfigLanguages(changed)) reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
+            for (const language of moduleConfigLanguages(changed)) {
+              // Even an unchanged caller can lose read access during the sweep.
+              // Keep its previous answer available to the caller recovery path.
+              reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(
+                language,
+                (filePath, ref, edge) => this.resolver.rememberCallerEdge(filePath, ref, edge)
+              );
+            }
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
@@ -1732,7 +1755,8 @@ export class CodeGraph {
             result.definitionDelta,
             result.changedFilePaths ?? [],
             edgesBeforeRetry,
-            (filePath, fd, stats) => this.resolver.stageCallerSource(filePath, fd, stats)
+            (filePath, fd, stats) => this.resolver.stageCallerSource(filePath, fd, stats),
+            (filePath, ref, edge) => this.resolver.rememberCallerEdge(filePath, ref, edge)
           );
           // And the failed refs under those names: a call that failed only
           // because two definitions shared its name (`x.go()` with `go` in two
@@ -1849,6 +1873,13 @@ export class CodeGraph {
           if (before !== now) this.stampPhpWebRoots(now);
         }
 
+        // A marker edit changes which theme supplies these references even
+        // when no source file changed. Resolve just the affected files.
+        if (result.shopifyReopenedFiles) {
+          const refs = this.queries.getUnresolvedReferencesByFiles(result.shopifyReopenedFiles);
+          if (refs.length > 0) await this.resolver.resolveAndPersistListYielding(refs, false);
+        }
+
         // Orphan sweep (#1187). A resolution pass that dies mid-run — the #850
         // daemon liveness watchdog's SIGKILL (#1122), Ctrl-C, a crash — leaves
         // the refs it never reached in unresolved_refs, and the git-scoped fast
@@ -1910,7 +1941,9 @@ export class CodeGraph {
           const touchedPy = touched.filter((p) => /\.pyi?$/.test(p));
           if (touched.length > 0) {
             const tTypes = Date.now();
-            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? []);
+            const { resolveModuleFile } = this.resolver.getResolutionContext();
+            const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? [],
+              resolveModuleFile ? (source, importer) => resolveModuleFile(source, importer, 'python') : undefined);
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
             const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
@@ -1988,6 +2021,12 @@ export class CodeGraph {
           try { this.queries.setMetadata('index_state', 'complete'); } catch { /* advisory */ }
         }
 
+        const deniedCallers = this.resolver.finishCallerRebinds();
+        if (deniedCallers.size > 0) {
+          for (const file of deniedCallers) this.orchestrator.deferCallerRebind(file);
+          result.failedFilePaths = [...new Set([...(result.failedFilePaths ?? []), ...deniedCallers])];
+          result.permissionDeniedPaths = [...new Set([...(result.permissionDeniedPaths ?? []), ...deniedCallers])];
+        }
         this.orchestrator.finishGitIndexState(gitState, fullReconcile, result.failedFilePaths);
 
         if (fullReconcile && result.filesChecked > 0) this.pendingFullReconcile = false;
@@ -2001,6 +2040,8 @@ export class CodeGraph {
       } finally {
         try {
           this.resolver.clearStagedCallerSources();
+          this.resolver.useIndexedShopifyJsonOwners(false);
+          for (const file of this.resolver.finishCallerRebinds()) this.orchestrator.deferCallerRebind(file);
           this.orchestrator.finishCallerRecovery(syncComplete);
         } finally {
           // Mirror indexAll's teardown: stop the valve, then restore the
@@ -3110,6 +3151,14 @@ export class CodeGraph {
    */
   getFile(filePath: string): FileRecord | null {
     return this.queries.getFileByPath(filePath);
+  }
+
+  /**
+   * Verify a selected node's range against an already-read source digest.
+   * Null means the source does not match the indexed file.
+   */
+  isIndexedNodeSourceCurrent(node: Node, contentHash: string): boolean | null {
+    return this.queries.isIndexedNodeSourceCurrent(node, contentHash);
   }
 
   /**
