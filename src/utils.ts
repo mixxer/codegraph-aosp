@@ -34,6 +34,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { threadId } from 'worker_threads';
 import { readRegularFileSync } from './file-limits';
+import { FileLockTakenError } from './errors';
 
 // ============================================================
 // SECURITY UTILITIES
@@ -564,11 +565,16 @@ export class FileLock {
     const refusal = this.tryAcquire(0);
     if (refusal) {
       const who = refusal.state === 'held' && refusal.pid !== undefined ? ` (PID ${refusal.pid})` : '';
-      throw new Error(
+      throw new FileLockTakenError(
         `CodeGraph database is locked by another process${who}. ` +
         `If this is stale, run 'codegraph unlock' or delete ${this.lockPath}`
       );
     }
+  }
+
+  /** Check whether the lock appears held, without acquiring or clearing it. */
+  isHeld(): boolean {
+    return this.readHolder().state === 'held';
   }
 
   /** Null once the lock is ours; otherwise what kept us out. */
@@ -649,9 +655,9 @@ export class FileLock {
       return age < EMPTY_LOCK_GRACE_MS ? { state: 'held' } : { state: 'stale' };
     }
     const pid = parseInt(content, 10);
-    // Malformed: no process owns it.
-    if (!(pid > 0)) return { state: 'stale' };
-    return this.isProcessAlive(pid) ? { state: 'held', pid } : { state: 'stale' };
+    // A process ID must fit the signed 32-bit range accepted by process.kill.
+    if (!(pid > 0 && pid <= 2_147_483_647)) return { state: 'stale' };
+    return this.mayBeAlive(pid) ? { state: 'held', pid } : { state: 'stale' };
   }
 
   /**
@@ -716,16 +722,13 @@ export class FileLock {
     }
   }
 
-  /**
-   * Check if a process is still running
-   */
-  private isProcessAlive(pid: number): boolean {
+  private mayBeAlive(pid: number): boolean {
     try {
       process.kill(pid, 0);
       return true;
     } catch (err) {
-      // EPERM: it exists but is not ours to signal (another user's, or elevated on Windows).
-      return (err as NodeJS.ErrnoException).code === 'EPERM';
+      // Only ESRCH confirms the owner is gone. Keep the lock on EPERM or any inconclusive error.
+      return (err as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH';
     }
   }
 }

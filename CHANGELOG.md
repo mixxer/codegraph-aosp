@@ -66,6 +66,30 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- MCP sessions can keep the index up to date when the shared daemon is unavailable and an unrelated process has reused the previous writer’s process ID.
+- A client waiting for a starting writer can now retry promptly if the writer exits and its process number is reused.
+- On macOS and Linux, CodeGraph can recognize when a process ID recorded in a writer or rebuild lock belongs to a different program.
+- MCP sessions wait for an active index rebuild before resuming live updates when their process ID was reused.
+- A busy CodeGraph daemon stays reachable when a stop or cleanup command times out waiting for it to respond.
+- On Windows, starting a direct MCP session or rebuilding an index now waits briefly if another program still has the previous session’s lock file open.
+- ColdFusion components keep their methods and calls when a prefixed tag name contains a nested interpolation.
+- `codegraph sync` waits briefly when an MCP server is updating the same project, so it can finish without a manual retry.
+- If an earlier setup left an incomplete database, `codegraph init` now explains how to recover instead of suggesting a sync.
+- When you run CodeGraph’s tests in a debug build, the Rust lookup check no longer reports a slowdown just because it had more lines to search.
+- ColdFusion components now keep their methods and calls when literal tag names contain hashes outside `<cfoutput>`.
+- ColdFusion components keep their methods and count matching calls only once when a dynamic tag wraps a void HTML element such as `<br>` or `<img>`.
+- ColdFusion tag names with adjacent expressions now show changed calls in the closing tag without repeating matching calls.
+- CodeGraph now finds methods after standalone Ruby heredocs whose long quoted Unicode markers close within the scanner’s lookahead limit.
+- Ruby heredocs with empty quoted markers in assignments and parenthesized calls no longer add spurious methods to search results.
+- ColdFusion caller searches now find functions used inside a query nested in another query’s SQL string.
+- ColdFusion callers now include calls inside SQL string interpolations and dynamic tag names.
+- CodeGraph now finds calls in Ruby heredocs when a literal `#` separates two interpolations.
+- CodeGraph now leaves the index locked when it can't tell whether another process is still writing to it.
+- Ruby heredocs with quoted markers that start with a space or tab now close correctly, so methods and calls after them are indexed.
+- Ruby files with heredocs opened inside another heredoc's interpolation now retain the methods and calls that follow them.
+- Ruby heredocs now close at the correct line when a quoted end marker contains Unicode or a body line adds text or whitespace after the marker.
+- Indexing Swift files now keeps declarations that follow interpolated or multiline raw strings with long `#` delimiters.
+- On macOS and Linux, Pascal modules with a missing declaration name keep literal backslashes from the filename in their indexed name.
 - The native engine preserves literal backslashes in Unix filenames when displaying file nodes.
 - The TypeScript fallback reader no longer loses calls and later declarations in deeply nested arrow functions assigned to variables.
 - The TypeScript fallback reader now retains calls and later declarations when parameter defaults contain deeply nested functions.
@@ -122,6 +146,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
 - A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
 - On Linux ARM, a Ruby file with an accented letter in a heredoc's end word, like `<<'é'`, a Terraform file with a heredoc whose name is longer than 127 characters, and a Swift file with a raw string written with 128 or more `#` are now read the same way as on every other platform.
+- Swift properties no longer disappear from the index when two regular expressions such as `#/a/#` and `#/b/#` share a line.
+- CodeGraph now finds Swift methods and properties after regular expressions such as `#// a/#` without mistaking text inside `##//x/#; let ghost = 0/##` for a property, even with Windows line endings.
 - A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
 - In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.

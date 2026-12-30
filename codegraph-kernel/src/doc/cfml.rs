@@ -10,7 +10,7 @@
 //! out into one more `cfscript` part whose references go back to their tags.
 //! A `<cfscript>` block the tag grammar read past its first `</cfscript>`
 //! is blanked up to there and the text parsed again, as the reference does
-//! (`closeUnclosedScriptBlocks`, `overrunClose`), at most sixteen times.
+//! (`repairTagErrors`, `overrunClose`), at most sixteen times.
 //!
 //! The document's own deferral classes, beside the parts' (`mod.rs`):
 //!
@@ -32,9 +32,10 @@ use std::rc::Rc;
 use tree_sitter as ts;
 
 use super::parts::read_part;
-use super::text::{is_word, trim, Text};
+use super::text::{is_space, is_word, trim, Text};
 use super::values::{End, JVal, Result as Values, VEdge, VError, VNode, VRef};
 use crate::buffers::{edge_kind_index, node_kind_index, BoolFlags, FLAG_IS_EXPORTED, NONE, REF_LANG_FILE};
+use crate::cfscript::interpolation_ranges;
 use crate::ids::{self, NodeIdAllocator};
 
 /// Re-parses of a tag file at most (`MAX_SCRIPT_REPARSES`).
@@ -283,26 +284,256 @@ fn parser_for(language: &str) -> Result<ts::Parser, String> {
     Ok(parser)
 }
 
-/// The `cf_script_content` nodes an ERROR holds (`unclosedScriptContents`),
-/// as `(start, end, row)`: only subtrees that hold an error are entered.
-fn unclosed_script_contents(root: ts::Node) -> Vec<(usize, usize, usize)> {
-    let mut found = Vec::new();
+/// End of an uninterrupted run of #expressions# before any attributes.
+fn adjacent_hashes(text: &[u16], start: usize, limit: usize, tag_starts: &[usize]) -> usize {
+    let mut end = start;
+    for span in interpolation_ranges(&text[start..limit], Some(tag_starts), false) {
+        if start + span.start != end + 1 {
+            break;
+        }
+        end = start + span.end + 1;
+    }
+    end
+}
+
+/// The scanner stops at the first inner hash of x-#wrap(#inner()#)#.
+/// A damaged parse can swallow the closing name and the following methods.
+/// Hide inner hashes on both sides for one tentative parse. A name fits
+/// in 64 characters plus a final #, at most 130 UTF-16 units.
+fn mask_prefixed_names(source: &[u16], masked: &mut [u16]) -> (HashMap<usize, usize>, Vec<std::ops::Range<usize>>) {
+    let mut names = HashMap::new();
+    let mut checks = Vec::new();
+    let hash = b'#' as u16;
+    if !source.contains(&hash) {
+        return (names, checks);
+    }
+    let name_char = |u| is_word(u) || u == b':' as u16 || u == b'-' as u16;
+    for (at, &unit) in source.iter().enumerate() {
+        if unit != b'<' as u16 {
+            continue;
+        }
+        let start = at + if source.get(at + 1) == Some(&(b'/' as u16)) { 2 } else { 1 };
+        let rest = &source[start..source.len().min(start + 130)];
+        if !rest.first().copied().is_some_and(name_char) || rest.get(..2).is_some_and(|p| eq_ascii_ci(p, "cf")) {
+            continue;
+        }
+        let mut end = 1;
+        while end < 63 && rest.get(end).is_some_and(|&u| name_char(u) || u == b'.' as u16) {
+            end += 1;
+        }
+        if rest.get(end) != Some(&hash) {
+            continue;
+        }
+        let limit = rest.iter().position(|&u| matches!(u, 0x3c | 0x3e | 0x0d | 0x0a)).unwrap_or(rest.len());
+        let name = &rest[..limit];
+        let mut changed = false;
+        let first = checks.len();
+        for span in interpolation_ranges(name, None, true) {
+            if span.start != end + 1 {
+                break;
+            }
+            checks.push(start + span.start..start + span.end);
+            for unit in &mut masked[start + span.start..start + span.end] {
+                if *unit == hash {
+                    *unit = b' ' as u16;
+                    changed = true;
+                }
+            }
+            end = span.end + 1;
+            while name.get(end).copied().is_some_and(name_char) {
+                end += 1;
+            }
+        }
+        if changed {
+            names.insert(start, start + end);
+        } else {
+            checks.truncate(first);
+        }
+    }
+    (names, checks)
+}
+
+/// Confirm every edit in a complete self-closing element or an explicit
+/// pair. Reject strings, comments, broken tags and mismatched names.
+fn confirmed_prefixed_names(root: ts::Node, names: &HashMap<usize, usize>, source: &[u16]) -> bool {
+    if root.has_error() {
+        return false;
+    }
+    let edited = |node: &ts::Node| node.kind() == "tag_name" && names.get(&si(*node)) == Some(&ei(*node));
+    let count = |element: ts::Node| {
+        let Some(first) = element.named_child(0) else { return 0 };
+        let Some(open) = first.named_child(0).filter(edited) else { return 0 };
+        if first.kind() == "self_closing_tag" {
+            return 1;
+        }
+        let last = element.named_child(element.named_child_count() - 1);
+        let Some(last) = last.filter(|n| n.kind() == "end_tag") else { return 0 };
+        let Some(close) = last.named_child(0).filter(edited) else { return 0 };
+        let fold = |&u: &u16| if u < 128 { (u as u8).to_ascii_uppercase() as u16 } else { u };
+        if first.kind() == "start_tag" && source[si(open)..ei(open)].iter().map(fold).eq(source[si(close)..ei(close)].iter().map(fold)) {
+            2
+        } else {
+            0
+        }
+    };
+    let mut confirmed = 0;
+    let mut cursor = root.walk();
+    loop {
+        if cursor.node().kind() == "element" {
+            confirmed += count(cursor.node());
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return confirmed == names.len();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TagErrors {
+    scripts: Vec<(usize, usize, usize)>,
+    tails: Vec<(usize, usize)>,
+    checks: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+#[derive(Clone, Copy)]
+struct Opening {
+    start: usize,
+    end: usize,
+    tag_end: usize,
+}
+
+enum ElementKind {
+    Dynamic(Opening),
+    Void,
+    Other,
+}
+
+/// Only a name beginning with # can start a dynamic pair. Leave unusual
+/// openings to the parsed tag, as `startsWithStaticName` does.
+fn starts_with_static_name(element: ts::Node, text: &[u16]) -> bool {
+    let start = si(element);
+    text.get(start) == Some(&(b'<' as u16))
+        && text.get(start + 1).is_some_and(|&u| u < 128 && (u as u8).is_ascii_alphabetic())
+}
+
+/// The grammar can attach </#...#> to a void element instead of the
+/// enclosing dynamic tag. Only a real container blocks that outer pairing.
+fn element_kind(element: ts::Node, text: &[u16]) -> ElementKind {
+    let Some(tag) = element.named_child(0).filter(|n| n.kind() == "start_tag") else { return ElementKind::Other };
+    let Some(name) = tag.named_child(0).filter(|n| n.kind() == "tag_name") else { return ElementKind::Other };
+    let units = &text[si(name)..ei(name)];
+    if name.named_child_count() > 0 && units.first() == Some(&(b'#' as u16)) {
+        return ElementKind::Dynamic(Opening { start: si(name), end: ei(name), tag_end: ei(tag) });
+    }
+    const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
+    if units.len() <= 6 && VOID.iter().any(|name| eq_ascii_ci(units, name)) {
+        return ElementKind::Void;
+    }
+    ElementKind::Other
+}
+
+/// `tagErrors`: only enter subtrees with errors.
+fn tag_errors(root: ts::Node, text: &[u16]) -> TagErrors {
+    let mut found = TagErrors::default();
+    // Bound each scan by the next parsed candidate even if a quote in
+    // the current closing name never terminates.
+    let mut pending = None;
+    let mut dynamic_opens = 0usize;
+    let mut outer_opens = Vec::new();
+    let mut tag_starts = Vec::new();
+    let mut first_html_tag = None;
+    let finish_tail = |found: &mut TagErrors, pending: Option<(usize, bool)>, limit: usize, tags: &[usize], html: Option<usize>| {
+        let Some((start, literal)) = pending.filter(|&(start, _)| start < limit) else { return };
+        let tail = adjacent_hashes(text, start, limit, tags);
+        if tail > start && text[tail..limit].iter().copied().find(|&u| !is_space(u)) == Some(b'>' as u16) {
+            if literal {
+                // Outside output only the first # is the name. Keep it to
+                // pair the tags and never blank past a markup boundary.
+                if !text[start..tail].iter().any(|&u| u == b'<' as u16 || u == b'>' as u16) {
+                    found.tails.push((start + 1, tail));
+                }
+                return;
+            }
+            found.tails.push((start, tail));
+            // After a missing #, a quote or comment marker in ordinary text
+            // can hide markup. Check the proposed code before erasing it.
+            if html.is_some_and(|at| at < tail) || tags.first().is_some_and(|&at| at < tail - start) {
+                for span in interpolation_ranges(&text[start..tail], Some(&[]), false) {
+                    found.checks.push((start, start + span.start..start + span.end));
+                }
+            }
+        }
+    };
     let mut cursor = root.walk();
     let mut parents: Vec<&'static str> = Vec::new();
     loop {
         let node = cursor.node();
-        if node.kind() == "cf_script_content" && parents.last() == Some(&"ERROR") {
-            found.push((si(node), ei(node), row(node)));
+        // Only a <#...#> start can pair with a repaired </#...#>. An
+        // argument in a prefixed name may contain a quoted dynamic close.
+        if node.kind() == "start_tag" && text.get(si(node) + 1) == Some(&(b'#' as u16)) {
+            dynamic_opens += 1;
+        }
+        if node.kind() == "end_tag" && text.get(si(node) + 2) == Some(&(b'#' as u16)) {
+            dynamic_opens = dynamic_opens.saturating_sub(1);
+        }
+        if let Some((start, _)) = pending {
+            if !node.has_error() && si(node) >= start {
+                let kind = node.kind();
+                if kind.starts_with("cf_") && kind.ends_with("_tag") {
+                    tag_starts.push(si(node) - start);
+                } else if first_html_tag.is_none()
+                    && matches!(kind, "element" | "script_element" | "style_element" | "start_tag" | "self_closing_tag" | "end_tag")
+                {
+                    // A sequence like x<y>z can also parse as markup. Let
+                    // the batch expression parse distinguish comparisons.
+                    first_html_tag = Some(si(node));
+                }
+            }
+        }
+        if parents.last() == Some(&"ERROR") {
+            if node.kind() == "cf_script_content" {
+                found.scripts.push((si(node), ei(node), row(node)));
+            }
+            // In </#a()##b()#> the grammar accepts #a()# in output and just
+            // # elsewhere. Check the complete run before hiding the remainder.
+            let split = node.kind() == "hash_expression" && text.get(ei(node)) == Some(&(b'#' as u16));
+            let literal = node.kind() == "hash_single";
+            if dynamic_opens > 0 && (split || literal) && text[..si(node)].ends_with(&[b'<' as u16, b'/' as u16])
+            {
+                dynamic_opens -= 1;
+                finish_tail(&mut found, pending, si(node) - 2, &tag_starts, first_html_tag);
+                tag_starts.clear();
+                first_html_tag = None;
+                pending = Some((if literal { si(node) } else { ei(node) }, literal));
+            }
         }
         if node.has_error() && cursor.goto_first_child() {
+            if node.kind() == "element" {
+                // A void element can take the close of a dynamic parent,
+                // shifting any further dynamic closes outward by one level.
+                let barrier = matches!(element_kind(node, text), ElementKind::Other);
+                outer_opens.push((dynamic_opens, barrier));
+                if barrier {
+                    dynamic_opens = 0;
+                }
+            }
             parents.push(node.kind());
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
+                finish_tail(&mut found, pending, text.len(), &tag_starts, first_html_tag);
                 return found;
             }
-            parents.pop();
+            if parents.pop() == Some("element") {
+                let (count, barrier) = outer_opens.pop().expect("saved on entry to element");
+                dynamic_opens = if barrier { count } else { count.min(dynamic_opens) };
+            }
         }
     }
 }
@@ -366,6 +597,9 @@ struct Walk<'a> {
     /// The first row of each node id (`this.nodes.find((n) => n.id === id)`).
     first_row: HashMap<String, u32>,
     exprs: Vec<TagExpr>,
+    tag_name_exprs: Vec<TagExpr>,
+    /// Unpaired dynamic starts. A real HTML container is a barrier.
+    dynamic_starts: Vec<Option<Opening>>,
     /// Blanked `<cfscript>` bodies by where they end: their start and row.
     blanked: HashMap<usize, (usize, usize)>,
     /// The text the tag grammar parses next.
@@ -391,6 +625,8 @@ impl<'a> Walk<'a> {
             ids: NodeIdAllocator::default(),
             first_row: HashMap::new(),
             exprs: Vec::new(),
+            tag_name_exprs: Vec::new(),
+            dynamic_starts: Vec::new(),
             blanked: HashMap::new(),
             tag_text,
             reparses: 0,
@@ -405,11 +641,22 @@ impl<'a> Walk<'a> {
     /// `extractTagBased`.
     fn run(mut self) -> Result<Values, String> {
         let mut parser = parser_for("cfml")?;
-        let mut tree = parse_units(&mut parser, self.text.units(), "the tag text")?;
+        let (names, checks) = mask_prefixed_names(self.text.units(), &mut self.tag_text);
+        let mut tree = parse_units(&mut parser, &self.tag_text, "the tag text")?;
+        // Opaque tokens can hide a malformed adjacent expression. Validate
+        // all spans in changed names together under the document deadline.
+        if !names.is_empty() && (!confirmed_prefixed_names(tree.root_node(), &names, self.text.units())
+            || !self.valid_tag_name_expressions(checks.into_iter())?.into_iter().all(|ok| ok))
+        {
+            drop(tree);
+            self.tag_text.copy_from_slice(self.text.units());
+            tree = parse_units(&mut parser, &self.tag_text, "the original tag text")?;
+        }
+        drop(names);
         loop {
             let mut warnings = Vec::new();
             if tree.root_node().has_error() {
-                let (next, left) = self.close_unclosed_script_blocks(&mut parser, tree)?;
+                let (next, left) = self.repair_tag_errors(&mut parser, tree)?;
                 tree = next;
                 warnings = left;
             }
@@ -432,16 +679,29 @@ impl<'a> Walk<'a> {
         Ok(self.out)
     }
 
-    /// `closeUnclosedScriptBlocks`: the tree to walk and the warnings of the
+    /// `repairTagErrors`: the tree to walk and the warnings of the
     /// blocks it still leaves unclosed.
-    fn close_unclosed_script_blocks(&mut self, parser: &mut ts::Parser, first: ts::Tree) -> Result<(ts::Tree, Vec<VError>), String> {
+    fn repair_tag_errors(&mut self, parser: &mut ts::Parser, first: ts::Tree) -> Result<(ts::Tree, Vec<VError>), String> {
         let mut tree = first;
         loop {
-            let unclosed = unclosed_script_contents(tree.root_node());
+            let mut errors = tag_errors(tree.root_node(), &self.tag_text);
+            if !errors.checks.is_empty() {
+                let valid = self.valid_tag_name_expressions(errors.checks.iter().map(|(_, span)| span.clone()))?;
+                let rejected: HashSet<_> = errors.checks.iter().zip(valid).filter_map(|((start, _), ok)| (!ok).then_some(*start)).collect();
+                errors.tails.retain(|(start, _)| !rejected.contains(start));
+            }
             let mut left = Vec::new();
             let mut blanked = false;
+            // Let the grammar pair the first hashes and restore the enclosing
+            // output or function. Read every expression from the original text.
+            if self.reparses < MAX_SCRIPT_REPARSES {
+                for (start, end) in errors.tails {
+                    self.blank_tag_text(start, end);
+                    blanked = true;
+                }
+            }
             let len = self.text.units().len();
-            for (start, end, row) in unclosed {
+            for (start, end, row) in errors.scripts {
                 let close = if self.reparses < MAX_SCRIPT_REPARSES { index_of_close(&self.closes, start, len) } else { None };
                 match close {
                     Some(close) if end > close && !self.blanked.contains_key(&close) => {
@@ -469,6 +729,10 @@ impl<'a> Walk<'a> {
             return;
         }
         self.blanked.insert(close, (start, row));
+        self.blank_tag_text(start, close);
+    }
+
+    fn blank_tag_text(&mut self, start: usize, close: usize) {
         if start < close {
             for u in &mut self.tag_text[start..close] {
                 if !matches!(*u, 0x0D | 0x0A | 0x2028 | 0x2029) {
@@ -494,6 +758,8 @@ impl<'a> Walk<'a> {
         self.ids = NodeIdAllocator::default();
         self.first_row.clear();
         self.exprs.clear();
+        self.tag_name_exprs.clear();
+        self.dynamic_starts.clear();
         self.overrun.clear();
     }
 
@@ -623,7 +889,7 @@ impl<'a> Walk<'a> {
                 i = self.extract_component(&children, i, root_type, file_row)? + 1;
                 continue;
             }
-            self.visit_tag(child, root_type, file_row, None, true, 0)?;
+            self.visit_tag(child, root_type, file_row, None, true, 0, false)?;
             i += 1;
         }
         Ok(())
@@ -648,13 +914,14 @@ impl<'a> Walk<'a> {
         let class_name: Option<Rc<str>> = (!name.is_empty()).then(|| Rc::from(name.as_str()));
         let mut last = at;
         let mut j = at + 1;
+        let hash_context = self.output_enabled(open);
         while j < siblings.len() {
             let sibling = siblings[j];
             if sibling.kind() == "cf_component_close_tag" {
                 last = j;
                 break;
             }
-            self.visit_tag(sibling, parent_type, class_row, class_name.clone(), true, 0)?;
+            self.visit_tag(sibling, parent_type, class_row, class_name.clone(), true, 0, hash_context)?;
             last = j;
             j += 1;
         }
@@ -663,7 +930,7 @@ impl<'a> Walk<'a> {
     }
 
     /// `extractInterfaceTag`.
-    fn extract_interface_tag(&mut self, tag: ts::Node, container: u32, depth: usize) -> Result<(), String> {
+    fn extract_interface_tag(&mut self, tag: ts::Node, container: u32, depth: usize, hash_context: bool) -> Result<(), String> {
         let start_tag = self.cf_start_tag(tag).unwrap_or(tag);
         let name = self.tag_attr(start_tag, "name").unwrap_or_else(|| self.component_name.clone());
         let line = row(tag) + 1;
@@ -675,7 +942,7 @@ impl<'a> Walk<'a> {
         let extends = self.tag_attr(start_tag, "extends");
         self.push_inheritance_refs(interface_row, extends, self.k.extends, start_tag);
         let class_name: Option<Rc<str>> = (!name.is_empty()).then(|| Rc::from(name.as_str()));
-        self.delegate_nested_tags(tag, interface_row, class_name, true, depth)
+        self.delegate_nested_tags(tag, interface_row, class_name, true, depth, hash_context)
     }
 
     /// `pushInheritanceRefs`: one reference per name of a comma-separated list.
@@ -692,7 +959,7 @@ impl<'a> Walk<'a> {
     }
 
     /// `extractFunctionTag`.
-    fn extract_function_tag(&mut self, tag: ts::Node, method: bool, container: u32, class_name: Option<Rc<str>>, depth: usize) -> Result<(), String> {
+    fn extract_function_tag(&mut self, tag: ts::Node, method: bool, container: u32, class_name: Option<Rc<str>>, depth: usize, hash_context: bool) -> Result<(), String> {
         let Some(name) = self.tag_attr(tag, "name").filter(|s| !s.is_empty()) else { return Ok(()) };
         let (kind, kind_name) = if method { (self.k.method, "method") } else { (self.k.function, "function") };
         let line = row(tag) + 1;
@@ -713,11 +980,11 @@ impl<'a> Walk<'a> {
         node.return_type = self.tag_attr(tag, "returntype");
         let fn_row = self.push_node(node);
         self.contains(container, fn_row);
-        self.delegate_nested_tags(tag, fn_row, None, false, depth)
+        self.delegate_nested_tags(tag, fn_row, None, false, depth, hash_context || self.output_enabled(tag))
     }
 
     /// `visitTag`.
-    fn visit_tag(&mut self, node: ts::Node, parent_type: &str, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize) -> Result<(), String> {
+    fn visit_tag(&mut self, node: ts::Node, parent_type: &str, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize, mut hash_context: bool) -> Result<(), String> {
         if crate::stack::exhausted() {
             // The stack guard defers the document when the walk returns.
             return Ok(());
@@ -727,11 +994,12 @@ impl<'a> Walk<'a> {
         }
         let kind = node.kind();
         match kind {
+            "cf_output_tag" => hash_context = true,
             "cf_script_tag" => return self.delegate_script_tag(node, container, class_name.as_deref()),
             "cf_query_tag" => self.delegate_query_tag(node, container)?,
             "cf_function_tag" => {
                 if decl_scope {
-                    self.extract_function_tag(node, class_name.is_some(), container, class_name, depth)?;
+                    self.extract_function_tag(node, class_name.is_some(), container, class_name, depth, hash_context)?;
                 }
                 return Ok(());
             }
@@ -742,7 +1010,10 @@ impl<'a> Walk<'a> {
             }
             "cf_tag" => {
                 if decl_scope && class_name.is_none() && self.cf_tag_name_is(node, "interface") {
-                    return self.extract_interface_tag(node, container, depth);
+                    return self.extract_interface_tag(node, container, depth, hash_context);
+                }
+                if self.cf_tag_name_is(node, "mail") || self.cf_tag_name_is(node, "objectcache") {
+                    hash_context = true;
                 }
                 if self.cf_tag_name_is(node, "loop") {
                     let start = self.cf_start_tag(node).unwrap_or(node);
@@ -751,6 +1022,18 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
+            "tag_name" => {
+                if !matches!(parent_type, "start_tag" | "self_closing_tag" | "end_tag") {
+                    return Ok(());
+                }
+                if node.named_child_count() > 0 {
+                    return self.delegate_nested_tags(node, container, class_name, decl_scope, depth, hash_context);
+                }
+                if hash_context {
+                    self.add_tag_name_expressions(node, container, None, ei(node));
+                }
+                return Ok(());
+            }
             _ => {
                 if TAG_EXPRESSION_PARENTS.contains(&parent_type) && TAG_EXPRESSION_TYPES.contains(&kind) {
                     self.add_tag_expression(node, container);
@@ -758,16 +1041,135 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        self.delegate_nested_tags(node, container, class_name, decl_scope && kind != "ERROR", depth)
+        self.delegate_nested_tags(node, container, class_name, decl_scope && kind != "ERROR", depth, hash_context)
     }
 
     /// `delegateNestedTags`.
-    fn delegate_nested_tags(&mut self, node: ts::Node, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize) -> Result<(), String> {
+    fn delegate_nested_tags(&mut self, node: ts::Node, container: u32, class_name: Option<Rc<str>>, decl_scope: bool, depth: usize, hash_context: bool) -> Result<(), String> {
         let parent_type = node.kind();
-        for child in named(node) {
-            self.visit_tag(child, parent_type, container, class_name.clone(), decl_scope, depth + 1)?;
+        let saved_depth = self.dynamic_starts.len();
+        if parent_type == "element" && (saved_depth > 0 || !starts_with_static_name(node, &self.tag_text)) {
+            match element_kind(node, &self.tag_text) {
+                ElementKind::Dynamic(open) => self.dynamic_starts.push(Some(open)),
+                ElementKind::Other => self.dynamic_starts.push(None),
+                ElementKind::Void => {}
+            }
         }
+        for child in named(node) {
+            if child.kind() == "end_tag" {
+                if parent_type != "element" {
+                    continue;
+                }
+                let Some(close) = child.named_child(0).filter(|n| n.kind() == "tag_name") else { continue };
+                // A parsed hash_expression survives recovery even if the output setting did not.
+                let opaque = close.named_child_count() == 0;
+                let text = &self.text.units()[si(close)..ei(close)];
+                if opaque && (!hash_context || !text.contains(&(b'#' as u16))) {
+                    continue;
+                }
+                // Use each opener once even when the grammar left its
+                // element implicitly closed and put this end on a void child.
+                let dynamic = self.dynamic_starts.last().copied().flatten()
+                    .filter(|_| !opaque && text.first() == Some(&(b'#' as u16)));
+                let open = if let Some(open) = dynamic {
+                    self.dynamic_starts.pop();
+                    open
+                } else {
+                    let Some(start_tag) = node.named_child(0) else { continue };
+                    let Some(name) = start_tag.named_child(0) else { continue };
+                    Opening { start: si(name), end: ei(name), tag_end: ei(start_tag) }
+                };
+                if !opaque && self.text.units().get(ei(close)) == Some(&(b'#' as u16)) && self.tag_text.get(ei(close)) == Some(&(b' ' as u16)) {
+                    // Opening hashes after the first are parsed as attributes.
+                    // Stop at the first gap so a real attribute never matches.
+                    let end = adjacent_hashes(self.text.units(), open.end, open.tag_end, &[]);
+                    self.add_tag_name_expressions(close, container, Some(open.start..end), ei(child) - 1);
+                    continue;
+                }
+                if &self.text.units()[open.start..open.end] == text {
+                    continue;
+                }
+                if opaque {
+                    self.add_tag_name_expressions(close, container, Some(open.start..open.end), ei(close));
+                    continue;
+                }
+            }
+            self.visit_tag(child, parent_type, container, class_name.clone(), decl_scope, depth + 1, hash_context)?;
+        }
+        self.dynamic_starts.truncate(saved_depth);
         Ok(())
+    }
+
+    /// `addTagNameExpressions`: compare each expression exactly even when HTML paired the names ignoring case.
+    fn add_tag_name_expressions(&mut self, node: ts::Node, container: u32, open: Option<std::ops::Range<usize>>, end: usize) {
+        let start = si(node);
+        let text = &self.text.units()[start..end];
+        if open.is_none() && !text.contains(&(b'#' as u16)) {
+            return;
+        }
+        // Group nested hashes in both prefixed names before comparing them.
+        // Recovered closing names keep the grouping used to find their tail.
+        let prefixed_name = end == ei(node) && &self.tag_text[start..end] != text;
+        let tag_starts = (end > ei(node)).then_some(&[] as &[usize]);
+        let opening = open.map(|range| &self.text.units()[range]).unwrap_or_default();
+        let mut previous = interpolation_ranges(opening, tag_starts, prefixed_name);
+        let (mut line, mut column, mut pos) = (row(node), col(node), 0);
+        for span in interpolation_ranges(text, tag_starts, prefixed_name) {
+            for &unit in &text[pos..span.start] {
+                if unit == b'\n' as u16 {
+                    line += 1;
+                    column = 0;
+                } else {
+                    column += 1;
+                }
+            }
+            pos = span.start;
+            if previous.next().is_some_and(|pair| opening[pair] == text[span.clone()]) {
+                continue;
+            }
+            // Masked names were already validated together before the tag walk.
+            let expressions = if prefixed_name { &mut self.exprs } else { &mut self.tag_name_exprs };
+            expressions.push(TagExpr {
+                start: start + span.start,
+                end: start + span.end,
+                row: line,
+                column,
+                text_column: 0,
+                scope: container,
+            });
+        }
+    }
+
+    /// Check proposed name expressions in one parse before a dangling
+    /// operator can consume a structural tag.
+    fn valid_tag_name_expressions(&mut self, expressions: impl ExactSizeIterator<Item = std::ops::Range<usize>>) -> Result<Vec<bool>, String> {
+        let mut valid = vec![false; expressions.len()];
+        let mut synth = Vec::new();
+        let mut candidates = HashMap::new();
+        for (index, expr) in expressions.enumerate() {
+            candidates.insert(synth.len(), (index, synth.len() + expr.len() + 2));
+            synth.push(b'(' as u16);
+            synth.extend_from_slice(&self.text.units()[expr]);
+            synth.extend(b");\n".map(u16::from));
+        }
+        if self.script_parser.is_none() {
+            self.script_parser = Some(parser_for("cfscript")?);
+        }
+        let parser = self.script_parser.as_mut().expect("made above");
+        let tree = parse_units(parser, &synth, "tag name expressions")?;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if !node.has_error() && matches!(node.kind(), "parenthesized_expression" | "arguments") {
+                if let Some(&(index, end)) = candidates.get(&si(node)) {
+                    if ei(node) == end {
+                        valid[index] = true;
+                        continue;
+                    }
+                }
+            }
+            pending.extend(named(node));
+        }
+        Ok(valid)
     }
 
     /// `addTagExpression`.
@@ -782,6 +1184,11 @@ impl<'a> Walk<'a> {
     /// its own line and ended with `;`, read as one cfscript part, and each
     /// reference handed back to its expression's scope.
     fn extract_tag_expressions(&mut self) -> Result<(), String> {
+        if !self.tag_name_exprs.is_empty() {
+            let expressions = std::mem::take(&mut self.tag_name_exprs);
+            let valid = self.valid_tag_name_expressions(expressions.iter().map(|expr| expr.start..expr.end))?;
+            self.exprs.extend(expressions.into_iter().zip(valid).filter_map(|(expr, ok)| ok.then_some(expr)));
+        }
         if self.exprs.is_empty() {
             return Ok(());
         }
@@ -1038,6 +1445,29 @@ impl<'a> Walk<'a> {
 
     /// `tagAttrValueNode`.
     fn tag_attr_value<'t>(&self, tag: ts::Node<'t>, name: &str, whole_value: bool) -> Attr<'t> {
+        let wrapper = match self.tag_attr_value_wrapper(tag, name) {
+            Attr::Value(wrapper) => wrapper,
+            other => return other,
+        };
+        if whole_value && wrapper.named_child_count() != 1 {
+            return Attr::Null;
+        }
+        first_named(wrapper, &["attribute_value"]).map_or(Attr::Null, Attr::Value)
+    }
+
+    /// Literal output values that enable interpolation in a component or function body.
+    fn output_enabled(&self, tag: ts::Node) -> bool {
+        let Attr::Value(wrapper) = self.tag_attr_value_wrapper(tag, "output") else { return false };
+        let text = self.text.string(si(wrapper), ei(wrapper));
+        let text = match text.as_bytes().first() {
+            Some(b'\'' | b'"') if text.len() > 1 && text.as_bytes().first() == text.as_bytes().last() => &text[1..text.len() - 1],
+            _ => text.as_str(),
+        };
+        let positive = !text.is_empty() && text.len() <= 7 && text.bytes().all(|b| b.is_ascii_digit()) && text.bytes().any(|b| b != b'0');
+        positive || ["true", "yes", "#true#"].iter().any(|value| text.eq_ignore_ascii_case(value))
+    }
+
+    fn tag_attr_value_wrapper<'t>(&self, tag: ts::Node<'t>, name: &str) -> Attr<'t> {
         let mut attrs = Vec::new();
         for child in named(tag) {
             match child.kind() {
@@ -1052,14 +1482,8 @@ impl<'a> Walk<'a> {
             if !eq_ascii_ci(&self.text.units()[a..b], name) {
                 continue;
             }
-            let wrapper = first_named(attr, &["quoted_cf_attribute_value", "cf_attribute_value"]);
-            if whole_value && wrapper.map(|w| w.named_child_count()) != Some(1) {
-                return Attr::Null;
-            }
-            return match wrapper.and_then(|w| first_named(w, &["attribute_value"])) {
-                Some(v) => Attr::Value(v),
-                None => Attr::Null,
-            };
+            return first_named(attr, &["quoted_cf_attribute_value", "cf_attribute_value"])
+                .map_or(Attr::Null, Attr::Value);
         }
         Attr::Missing
     }

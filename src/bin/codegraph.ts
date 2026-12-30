@@ -51,8 +51,9 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, inspectCodeGraphRemovalSchema, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, WSL_CODEGRAPH_DIR } from '../directory';
-import { LockUnavailableError } from '../errors';
+import { FileLockTakenError, LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { isWslWindowsDrive } from '../sync/watch-policy';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -89,6 +90,7 @@ import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
+import type { IndexOptions } from '../index';
 import { isTestPath } from '../search/query-utils';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
@@ -1077,6 +1079,32 @@ async function runInit(
 
     const ignoreBeforeRepair = options.localOnly ? gitignoreMetadata(projectPath) : undefined;
     if (isInitialized(projectPath)) {
+      // Project discovery accepts a nodes table alone. An older initialization
+      // could stop there, before the rest of the core tables were created.
+      const directory = getCodeGraphDir(projectPath);
+      const database = path.join(directory, 'codegraph.db');
+      const stat = fs.statSync(database, { bigint: true, throwIfNoEntry: false });
+      if (stat && inspectCodeGraphRemovalSchema(database, stat) === 'unverified') {
+        const { isRebuildRunning, readWriterLock, rebuildBlocksFreshness } = await import('../mcp/writer-lock');
+        const { isProcessAlive } = await import('../mcp/daemon-registry');
+        const { FileLock } = await import('../utils');
+        const writer = readWriterLock(projectPath);
+        const lock = new FileLock(path.join(directory, 'codegraph.lock'));
+        if (isRebuildRunning(projectPath)) {
+          clack.log.info('An index rebuild is running in another process. Wait for it to finish, then retry.');
+        } else if (rebuildBlocksFreshness(projectPath) || (writer && isProcessAlive(writer.pid)) || lock.isHeld()) {
+          clack.log.warn('The index may still be in use. Close any running CodeGraph sessions, then retry.');
+        } else if (['-wal', '-shm', '-journal'].some(suffix => fs.existsSync(database + suffix))) {
+          clack.log.warn('SQLite journal files are present and the index may still be in use. Close any processes using the index, then retry.');
+          clack.log.info('If the journal files persist after retrying and you have confirmed that no process is using the index, rename the entire index folder and run "codegraph init" again.');
+        } else {
+          clack.log.warn(`Could not verify the index in ${directory}. Its database may be incomplete.`);
+          clack.log.info('Once no process is using it, move that folder aside and run "codegraph init" again.');
+        }
+        clack.outro('');
+        return;
+      }
+
       // `.codegraph/` alone isn't a working index: a first run that was killed
       // or failed partway leaves it behind, and "Already initialized" then reads
       // like a setup that only needs a sync (#3228). Say how the last run ended,
@@ -1485,19 +1513,41 @@ program
       // and that index then fails with "database is locked" (#2913). The git
       // hooks run this command, so a commit was enough.
       const { isRebuildInProgress } = await import('../mcp/writer-lock');
-      if (isRebuildInProgress(projectPath)) {
+      const reportRebuild = (): void => {
         if (!options.quiet) {
           info('A full index of this project ("codegraph init" or "codegraph index") is running in another process, so nothing was synced. Run "codegraph sync" once it finishes to pick up later changes.');
         }
+      };
+      if (isRebuildInProgress(projectPath)) {
+        reportRebuild();
         return;
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
       const cg = await CodeGraph.open(projectPath);
 
+      // A watcher or startup catch-up may briefly hold the sync lock. Retry
+      // only a refused acquisition, before sync could have changed the index.
+      const sync = async (syncOptions?: IndexOptions) => {
+        let retryUntil: number | undefined;
+        while (!isRebuildInProgress(projectPath)) {
+          try {
+            return await cg.sync(syncOptions);
+          } catch (err) {
+            if (!(err instanceof LockUnavailableError && err.cause instanceof FileLockTakenError)) throw err;
+            const now = performance.now();
+            retryUntil ??= now + 1000;
+            const remaining = retryUntil - now;
+            if (remaining <= 0) throw err;
+            await delay(Math.min(50, remaining));
+          }
+        }
+        return undefined;
+      };
+
       try {
         if (options.quiet) {
-          await cg.sync();
+          await sync();
           return;
         }
 
@@ -1507,9 +1557,13 @@ program
         process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
         const progress = createShimmerProgress();
 
-        const result = await cg.sync({
+        const result = await sync({
           onProgress: progress.onProgress,
         }).finally(() => progress.stop());
+        if (!result) {
+          reportRebuild();
+          return;
+        }
 
         const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
         // Sync re-reads changed files only, so a file left alone keeps what an
@@ -2999,7 +3053,7 @@ program
         removed = true;
       }
       const { clearStaleDaemonArtifacts } = await import('../mcp/daemon-registry');
-      removed = await clearStaleDaemonArtifacts(projectPath) || removed;
+      removed = await clearStaleDaemonArtifacts(projectPath, { recoverRegularSocket: true }) || removed;
       if (removed) success('Removed stale lock artifacts. You can now run indexing again.');
       else info(`No stale lock files found ${getGlyphs().dash} nothing to do`);
     } catch (err) {
