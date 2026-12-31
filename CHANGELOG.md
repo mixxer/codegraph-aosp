@@ -66,6 +66,12 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Uninstall and OpenCode setup now warn when they can’t remove an old instructions file.
+- Cursor setup and uninstall now warn when an old rules file could not be deleted.
+- If setup stops while updating instructions or cleaning up old settings, CodeGraph now lists the files it already changed.
+- Kiro setup and removal now tell you when an old steering file could not be deleted.
+- If refreshing Claude Code fails partway through, `codegraph install --refresh` now lists the files already changed.
+- `codegraph uninit` now tells you when to try again even if a folder in the path is named `retry`.
 - MCP sessions can keep the index up to date when the shared daemon is unavailable and an unrelated process has reused the previous writer’s process ID.
 - A client waiting for a starting writer can now retry promptly if the writer exits and its process number is reused.
 - On macOS and Linux, CodeGraph can recognize when a process ID recorded in a writer or rebuild lock belongs to a different program.
