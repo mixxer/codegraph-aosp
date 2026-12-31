@@ -4274,7 +4274,8 @@ program
       });
     } catch (err) {
       error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
+      // Let piped diagnostics and completed removals reach the reader.
+      process.exitCode = 1;
     }
   });
 

@@ -18,7 +18,7 @@ import * as fs from 'fs';
 import { applyEdits, modify, parse, type ParseError } from 'jsonc-parser';
 import type { WriteResult } from './types';
 import { assertUniquePath, assertUniqueServerSettings, containsServerPath, fillServerDefaults, hasRemoteTransport, removeEmptyObject, removeInPlace, setInPlace, withoutStrayComma } from './in-place-config';
-import { atomicWriteFileSync, backupUnparseableJson, ConfigNotEditableError, jsonDeepEqual, mcpServersForWrite, readJsonFileSnapshotForWrite, removeFileUnlessLinked, sameConfigDestination } from './shared';
+import { atomicWriteFileSync, backupUnparseableJson, ConfigNotEditableError, jsonDeepEqual, mcpServersForWrite, readJsonFileSnapshotForWrite, removeEmptyConfigFile, sameConfigDestination } from './shared';
 
 type FileResult = WriteResult['files'][number];
 type Edit = (text: string) => string;
@@ -127,8 +127,8 @@ export function removeCodegraphServer(file: string, alsoEdit: Edit = noEdit): Fi
   text = alsoEdit(text);
 
   if (text === before) return { path: file, action: 'not-found' };
-  if (/^\s*\{\s*\}\s*$/.test(text)) removeFileUnlessLinked(file, '{}\n');
-  else atomicWriteFileSync(file, text);
+  if (/^\s*\{\s*\}\s*$/.test(text)) return removeEmptyConfigFile(file, '{}\n');
+  atomicWriteFileSync(file, text);
   return { path: file, action: 'removed' };
 }
 
@@ -205,10 +205,9 @@ export function removeStrictCodegraphServer(file: string, deleteEmptyFile = fals
   if (withoutServer === before) return { path: file, action: 'not-found' };
   const text = removeEmptyObject(withoutServer, ['mcpServers']);
   if (deleteEmptyFile && /^\s*\{\s*\}\s*$/.test(text)) {
-    if (!removeFileUnlessLinked(file, '{}\n')) return { path: file, action: 'kept' };
-  } else {
-    atomicWriteFileSync(file, text);
+    return removeEmptyConfigFile(file, '{}\n');
   }
+  atomicWriteFileSync(file, text);
   return { path: file, action: 'removed' };
 }
 

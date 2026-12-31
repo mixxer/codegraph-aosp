@@ -416,15 +416,19 @@ pub fn blank_c_kernel_annotations<T: Unit>(v: &mut [T]) -> bool {
 /// at least one unit between).
 fn holds_designator<T: Unit>(v: &[T], a: usize, b: usize) -> bool {
     let s = &v[..b];
+    let mut bracket_search_from = a;
     for d in a..b {
         if d > a && !matches!(s[d - 1].u(), 0x2C | 0x7B | 0x28) && !is_space(s[d - 1].u()) {
             continue;
         }
         let end = if is(s, d, b'.') && ident_start_at(s, d + 1) {
             skip_word(s, d + 2)
-        } else if is(s, d, b'[') {
+        } else if d >= bracket_search_from && is(s, d, b'[') {
+            // Other '[' candidates before this ']' have the same suffix,
+            // or have empty brackets. Keep checking '.' candidates.
             let r = run(s, d + 1, |c| c != 0x5D);
-            if r == d + 1 || !is(s, r, b']') {
+            bracket_search_from = r + 1;
+            if r == d + 1 || r == b {
                 continue;
             }
             r + 1
@@ -453,8 +457,9 @@ pub fn blank_c_designated_macro_args<T: Unit>(v: &mut Vec<T>) -> bool {
         return false;
     }
     with_raw_strings_masked(v, |v, _| {
-        let n = v.len();
+        let mut ends = MacroCallEnds::<false>::new(v.len());
         let mut spans = Vec::new();
+        let mut designator_miss_end = 0;
         let mut p = 0;
         loop {
             let mut next_from = p;
@@ -463,21 +468,17 @@ pub fn blank_c_designated_macro_args<T: Unit>(v: &mut Vec<T>) -> bool {
                 let o = skip_space(v, skip_caps(v, s + 1));
                 if is(v, o, b'(') {
                     next_from = o + 1;
-                    let mut depth = 1i64;
-                    let mut i = o + 1;
-                    while i < n && depth > 0 {
-                        match v[i].u() {
-                            0x28 => depth += 1,
-                            0x29 => depth -= 1,
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    if depth == 0 {
-                        let close = i - 1;
-                        if holds_designator(v, o + 1, close) && is(v, skip_space(v, close + 1), b';') {
-                            spans.push((o + 1, close));
-                            next_from = close;
+                    if let Some(end) = ends.after(v, o) {
+                        let close = end - 1;
+                        // A nested call starts after '(' (an allowed designator
+                        // boundary) and closes earlier, so the parent's miss covers it.
+                        if close > designator_miss_end && is(v, skip_space(v, end), b';') {
+                            if holds_designator(v, o + 1, close) {
+                                spans.push((o + 1, close));
+                                next_from = close;
+                            } else {
+                                designator_miss_end = close;
+                            }
                         }
                     }
                 }

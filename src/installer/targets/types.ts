@@ -48,12 +48,13 @@ export interface DetectionResult {
  * `unchanged` means we touched the file but its contents were already
  * what we'd write — used for byte-identical idempotent re-runs.
  * `remove-failed` means a marked instructions block was found but its
- * file could not be unlinked.
+ * file could not be unlinked. `config-remove-failed` means a config file
+ * containing only CodeGraph's settings could not be unlinked.
  */
 export interface WriteResult {
   files: Array<{
     path: string;
-    action: 'created' | 'updated' | 'unchanged' | 'removed' | 'not-found' | 'kept' | 'remove-failed';
+    action: 'created' | 'updated' | 'unchanged' | 'removed' | 'not-found' | 'kept' | 'remove-failed' | 'config-remove-failed';
   }>;
   /**
    * Optional one-line notes the orchestrator surfaces verbatim — e.g.
@@ -63,7 +64,14 @@ export interface WriteResult {
   notes?: string[];
 }
 
-export interface InstallOptions {
+export interface FileTrackingOptions {
+  /** Report files already changed when the operation stops on an unexpected error. */
+  reportCompletedChanges?: (files: WriteResult['files']) => void;
+  /** Report uninstall operations in execution order when a sweep may need to replay them on failure. */
+  reportUninstallProgress?: (result: WriteResult) => void;
+}
+
+export interface InstallOptions extends Pick<FileTrackingOptions, 'reportCompletedChanges'> {
   /**
    * Whether to write the agent's permissions / auto-allow surface
    * (Claude `settings.json`, others where applicable). When the
@@ -78,8 +86,6 @@ export interface InstallOptions {
    * Targets without a prompt-hook concept ignore it.
    */
   promptHook?: boolean;
-  /** Report files already changed when installation stops on an unexpected error. */
-  reportCompletedChanges?: (files: WriteResult['files']) => void;
 }
 
 export interface AgentTarget {
@@ -120,7 +126,7 @@ export interface AgentTarget {
    * markdown sections. Must be safe to call when nothing was ever
    * installed (returns `not-found` actions).
    */
-  uninstall(loc: Location): WriteResult;
+  uninstall(loc: Location, opts?: FileTrackingOptions): WriteResult;
   /**
    * Print the MCP-server snippet a user would paste manually for this
    * target. Used by `codegraph install --print-config <id>` and by

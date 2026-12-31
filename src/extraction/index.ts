@@ -2026,7 +2026,11 @@ interface GitChanges {
  * case this cannot see (the child status that would report the deletions is gone
  * with it); a full `codegraph index` reconciles that.
  */
-export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null): GitChanges | null {
+export function getGitChangedFiles(
+  rootDir: string,
+  sinceCommit?: string | null,
+  isSource: typeof isSourceFile = isSourceFile,
+): GitChanges | null {
   try {
     // `git status` only ever describes the WORKING TREE, so a change that has
     // been committed leaves no entry and never enters the candidate set — the
@@ -2040,13 +2044,13 @@ export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null)
     // Custom extension → language overrides from the project's codegraph.json,
     // so change detection sees the same custom-extension files the full index does.
     const overrides = loadExtensionOverrides(rootDir);
-    const isSource = (filePath: string): boolean => isSourceFile(filePath, overrides, rootDir);
+    const sourceFilter = (filePath: string): boolean => isSource(filePath, overrides, rootDir);
     // A project in a folder below its repository's root (#1636). Git can say
     // nothing about a folder its repository ignores: decline, as the scan
     // does, so callers take the full scan that indexed the project.
     const repoPrefix = gitRepoPrefix(rootDir);
     if (repoPrefix && isIgnoredByEnclosingRepo(rootDir)) return null;
-    collectGitStatus(rootDir, '', changes, isSource, loadIncludeIgnoredMatcher(rootDir), loadExcludeMatcher(rootDir), sinceCommit ?? undefined, repoPrefix);
+    collectGitStatus(rootDir, '', changes, sourceFilter, loadIncludeIgnoredMatcher(rootDir), loadExcludeMatcher(rootDir), sinceCommit ?? undefined, repoPrefix);
     return changes;
   } catch {
     return null;
@@ -2274,18 +2278,28 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
  */
 export function scanDirectory(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  isSource = isSourceFile,
+): string[] {
+  return scanDirectoryWithAccess(rootDir, onProgress, isSource);
+}
+
+function scanDirectoryWithAccess(
+  rootDir: string,
+  onProgress?: (current: number, file: string) => void,
+  isSource = isSourceFile,
+  denials?: ScanAccessDenials,
 ): string[] {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
   // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir);
+  const gitFiles = getGitVisibleFiles(rootDir, undefined, isSource, denials);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
+      if (isSource(filePath, overrides, rootDir)) {
         files.push(filePath);
         count++;
         onProgress?.(count, filePath);
@@ -2295,7 +2309,7 @@ export function scanDirectory(
   }
 
   // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress);
+  return scanDirectoryWalk(rootDir, onProgress, undefined, isSource, denials);
 }
 
 /**
@@ -4909,6 +4923,12 @@ export class ExtractionOrchestrator {
       try {
         content = readSourceOrStamp(fullPath, initialStat);
       } catch (error) {
+        // Git can still list an unstaged deletion. If no indexed row remains,
+        // a missing path has no work to retry.
+        if (scanDenials?.gitOmissions && !tracked && isMissingPathError(error)) {
+          shopifyOwners.delete(filePath);
+          continue;
+        }
         if (isPermissionDenied(error)) permissionDeniedPaths.add(filePath);
         // An unchanged file probed for synthesis still needs no extraction.
         if (!unchanged) {
@@ -5143,15 +5163,15 @@ export class ExtractionOrchestrator {
    * ignored file, so the git fast path below saw no edit, addition or deletion
    * among them (#3086). The test is sync's own: an included file on disk is a
    * candidate when the index doesn't hold it or holds another size or mtime,
-   * and an indexed file `include` covers is one when it's gone or out of scope. So status
-   * calls pending exactly what a sync would pick up, and the caller's hash
-   * check decides as for any other candidate.
+   * and an indexed file `include` covers is one when its path no longer holds
+   * a file or leaves scope. The caller checks the current contents and scope of
+   * each candidate.
    */
-  private includedFileChanges(): string[] {
+  private includedFileChanges(isSource: typeof isSourceFile): string[] {
     const include = loadIncludeMatcher(this.rootDir);
     if (!include) return [];
     const out: string[] = [];
-    const onDisk = collectIncludedFilesForRoot(this.rootDir);
+    const onDisk = collectIncludedFilesForRoot(this.rootDir, isSource);
     for (const filePath of onDisk) {
       const tracked = this.queries.getFileByPath(filePath);
       if (!tracked) {
@@ -5170,7 +5190,7 @@ export class ExtractionOrchestrator {
     for (const filePath of this.queries.getAllFilePaths()) {
       if (!include.ignores(filePath)) continue;
       // An indexed include can leave scope while its file still exists.
-      if (!isSourceFile(filePath, overrides, this.rootDir) || scope.ignores(filePath) ||
+      if (!isSource(filePath, overrides, this.rootDir) || scope.ignores(filePath) ||
           (!onDisk.has(filePath) && probeSyncFile(path.join(this.rootDir, filePath)) === 'absent')) out.push(filePath);
     }
     return out;
@@ -5203,8 +5223,18 @@ export class ExtractionOrchestrator {
     let sinceCommit: string | null = null;
     try { sinceCommit = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? null; } catch { /* advisory */ }
     const dirtyPaths = this.indexedDirtyPaths(sinceCommit);
+    const { classify: classifyShopifyJson } = createShopifyJsonClassifier(this.rootDir);
+    const isStatusSource: typeof isSourceFile = (filePath, overrides) => {
+      if (isSourceFile(filePath, overrides)) return true;
+      const classification = classifyShopifyJson(filePath);
+      if (classification === 'theme') return true;
+      // A failed marker lookup leaves the indexed classification as evidence.
+      // Keep that candidate so its own bytes or confirmed absence decide status.
+      return (classification === 'denied' || classification === 'unknown') &&
+        this.queries.getFileByPath(filePath)?.language === 'liquid';
+    };
     const gitChanges = dirtyPaths !== null && canTrustGitFastPath(this.rootDir, sinceCommit)
-      ? getGitChangedFiles(this.rootDir, sinceCommit)
+      ? getGitChangedFiles(this.rootDir, sinceCommit, isStatusSource)
       : null;
 
     if (gitChanges) {
@@ -5217,30 +5247,30 @@ export class ExtractionOrchestrator {
       // have been recreated locally; a previously indexed dirty path may have
       // vanished from git status after restore. Classify current disk vs DB once.
       const gitCandidates = new Set([...gitChanges.deleted, ...gitChanges.modified, ...gitChanges.added, ...dirtyPaths!, ...this.sparseCheckoutChanges()]);
-      const candidates = new Set([...gitCandidates, ...this.includedFileChanges()]);
+      const candidates = new Set([...gitCandidates, ...this.includedFileChanges(isStatusSource)]);
       const scope = this.scopedSyncMatcher();
       const overrides = loadExtensionOverrides(this.rootDir);
       for (const filePath of candidates) {
         const tracked = this.queries.getFileByPath(filePath);
         const fullPath = path.join(this.rootDir, filePath);
-        if (!isSourceFile(filePath, overrides, this.rootDir) || scope.ignores(filePath) || !fs.existsSync(fullPath)) {
+        if (!isStatusSource(filePath, overrides) || scope.ignores(filePath)) {
           if (tracked) removed.push(filePath);
+          continue;
+        }
+        // Sync can retain an indexed file after an access failure, so only a
+        // confirmed absence counts as a removal here.
+        const status = probeSyncFile(fullPath);
+        if (typeof status === 'string') {
+          if (status === 'absent' && tracked) removed.push(filePath);
           continue;
         }
         // Include-only candidates can be gitignored and need a disk check, but
         // unchanged size/mtime avoids reading all vendor source on every status.
         // Keep hashing paths Git or the dirty ledger explicitly reported.
-        if (tracked && !gitCandidates.has(filePath)) {
-          try {
-            const stat = fs.statSync(fullPath);
-            if (stat.isFile() && stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) continue;
-          } catch (error) {
-            logDebug('Skipping unstattable file while detecting changes', { filePath, error: String(error) });
-            continue;
-          }
-        }
+        if (tracked && !gitCandidates.has(filePath) &&
+            status.size === tracked.size && Math.floor(status.mtimeMs) === Math.floor(tracked.modifiedAt)) continue;
         let content: string | null;
-        try { content = readSourceOrStamp(fullPath); }
+        try { content = readSourceOrStamp(fullPath, status); }
         catch (error) {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
@@ -5259,7 +5289,6 @@ export class ExtractionOrchestrator {
     }
 
     // === Fallback: full scan (non-git project or git failure) ===
-    const currentFiles = new Set(scanDirectory(this.rootDir));
     const trackedFiles = this.queries.getAllFiles();
 
     // Build Map for O(1) lookups
@@ -5268,29 +5297,62 @@ export class ExtractionOrchestrator {
       trackedMap.set(f.path, f);
     }
 
+    const isSource: typeof isSourceFile = (filePath, overrides) => {
+      if (isSourceFile(filePath, overrides)) return true;
+      const classification = classifyShopifyJson(filePath);
+      if (classification === 'theme') return true;
+      // Keep an indexed Liquid template eligible for content comparison while
+      // its marker is inaccessible. A git listing can still name a deleted
+      // template, so confirm its absence separately from the marker's status.
+      return (classification === 'denied' || classification === 'unknown') &&
+        trackedMap.get(filePath)?.language === 'liquid' &&
+        probeSyncFile(path.join(this.rootDir, filePath)) !== 'absent';
+    };
+    const permissionDeniedPaths = new Set<string>();
+    const scanDenials = new ScanAccessDenials(permissionDeniedPaths);
+    const currentFiles = new Set(scanDirectoryWithAccess(this.rootDir, undefined, isSource, scanDenials));
+
     const added: string[] = [];
     const modified: string[] = [];
-    const removed: string[] = [];
+    let removed: string[] = [];
 
-    // Find removed files
+    // As in sync, check an omitted indexed path directly only if a scan denial
+    // covers it. Current ignore and exclude rules still decide eligibility.
+    let overrides: Record<string, Language> | undefined;
+    const checkOmittedSource = (filePath: string): boolean => {
+      const fullPath = lexicalPathWithinRoot(this.rootDir, filePath);
+      return !!fullPath
+        && isSource(filePath, overrides ??= loadExtensionOverrides(this.rootDir))
+        && probeSyncFile(fullPath) !== 'absent';
+    };
     for (const tracked of trackedFiles) {
-      if (!currentFiles.has(tracked.path)) {
+      if (!currentFiles.has(tracked.path) && !scanDenials.retains(tracked.path, checkOmittedSource)) {
+        scanDenials.gitOmissions?.consider(tracked.path, checkOmittedSource, permissionDeniedPaths);
         removed.push(tracked.path);
       }
     }
+    // Git can omit a whole directory without reporting an error. Resolve
+    // nested ignore rules in batches before accepting those removals.
+    const retained = scanDenials.gitOmissions?.retained();
+    if (retained?.size) removed = removed.filter(filePath => !retained.has(filePath));
 
     // Find added and modified files
     for (const filePath of currentFiles) {
       const fullPath = path.join(this.rootDir, filePath);
+      const tracked = trackedMap.get(filePath);
       let content: string | null;
       try {
         content = readSourceOrStamp(fullPath);
       } catch (error) {
+        // Git keeps listing a tracked file until its deletion is staged.
+        if (tracked && isMissingPathError(error)) {
+          removed.push(filePath);
+          continue;
+        }
         logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
         continue;
       }
 
-      const tracked = trackedMap.get(filePath);
       // Directories and MPEG transport streams named `.ts` (#1910) are ineligible.
       if (content === null) {
         if (tracked) removed.push(filePath);

@@ -26,6 +26,7 @@ import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './lang
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import {
   findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendIsShift, RUBY_QUOTED_APPEND_RETRIES,
+  RubyBlockParameters, rubyHeredocBindings,
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
@@ -927,7 +928,8 @@ interface PascalRoutineCandidate {
 type PendingVisit =
   | null // Leave the function scope after its queued body.
   | { node: SyntaxNode; parent?: SyntaxNode }
-  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] };
+  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] }
+  | { leaveScope: () => void };
 
 function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: SyntaxNode[]): void {
   // Carry parents forward because reading node.parent walks from the tree root.
@@ -1001,6 +1003,7 @@ export class TreeSitterExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   // Spans in the append-only reference list, one per parameter list already scanned inside another.
   private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
+  private rubyHeredocBindings?: Map<number, boolean>;
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
@@ -1218,8 +1221,8 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
-      if (this.language === 'cfscript' && !this.cfmlQueryBounds) {
-        parsed = maskCfmlQueryCommentHashes(parsed);
+      if (this.language === 'cfscript') {
+        parsed = maskCfmlQueryCommentHashes(parsed, this.cfmlQueryBounds);
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
@@ -1318,6 +1321,9 @@ export class TreeSitterExtractor {
       const packageNodeId = this.extractFilePackage(this.tree.rootNode);
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
+      if (this.language === 'ruby' && this.source.includes('<<') && this.source.includes('|')) {
+        this.rubyHeredocBindings = rubyHeredocBindings(this.tree.rootNode);
+      }
       this.visitNode(this.tree.rootNode);
       if (this.cfmlQueryExpressions.length > 0) {
         this.extractCfmlQueryCalls(budgetMs, startTime);
@@ -1379,6 +1385,7 @@ export class TreeSitterExtractor {
       this.source = '';
       this.sourceAsWritten = null;
       this.cfmlQueryExpressions = [];
+      this.rubyHeredocBindings = undefined;
     }
 
     return {
@@ -2687,7 +2694,7 @@ export class TreeSitterExtractor {
     const isExported = commonJsExport || this.exportedMemberFn === node.id || this.extractor.isExported?.(node, this.source);
     const isAsync = this.extractor.isAsync?.(node);
     const isStatic = this.extractor.isStatic?.(node);
-    const returnType = this.extractor.getReturnType?.(node, this.source);
+    const returnType = this.extractor.getReturnType?.(node, this.source, name);
 
     const funcNode = this.createNode('function', name, node, {
       docstring,
@@ -2779,7 +2786,7 @@ export class TreeSitterExtractor {
       visibility: this.extractor!.getVisibility?.(node),
       isAsync: this.extractor!.isAsync?.(node),
       isStatic: member.isStatic,
-      returnType: this.extractor!.getReturnType?.(node, this.source),
+      returnType: this.extractor!.getReturnType?.(node, this.source, member.name),
     });
     if (method) {
       this.extractTypeAnnotations(node, method.id);
@@ -3217,7 +3224,7 @@ export class TreeSitterExtractor {
     // Only persist abstract when true — a false return must not mint `isAbstract: false`
     // on every ordinary method (breaks kernel↔wasm parity JSON equality).
     const isAbstract = this.extractor.isAbstract?.(node) ? true : undefined;
-    const returnType = this.extractor.getReturnType?.(node, this.source);
+    const returnType = this.extractor.getReturnType?.(node, this.source, name);
     // A method that is a top-level declaration (Go: `func (r *T) Name()`) has
     // the same exportedness rule as a function — the name's case — and a
     // consumer asking "can another package name this?" needs it on methods
@@ -6108,7 +6115,7 @@ export class TreeSitterExtractor {
     const text = this.source.slice(node.startIndex, node.endIndex);
     if (!text.includes('#')) return;
     const { row, column } = node.startPosition;
-    for (const span of cfmlQueryExpressions(text)) {
+    for (const span of cfmlQueryExpressions(text, false, this.source[node.startIndex - 1])) {
       this.cfmlQueryExpressions.push({
         text: span.text,
         joined: span.joined,
@@ -8491,6 +8498,7 @@ export class TreeSitterExtractor {
     if (!this.extractor) return;
 
     const pending: PendingVisit[] = [{ node: body }];
+    const rubyBlockParameters = this.language === 'ruby' ? new RubyBlockParameters() : undefined;
     const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
     const queueBody: QueueFunctionBody | undefined = queueNamedBodies ? (nestedBody, defaults) => {
       // Visit defaults and body in the new scope, then restore the enclosing scope.
@@ -8502,6 +8510,8 @@ export class TreeSitterExtractor {
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
+      const leaveScope = rubyBlockParameters?.enter(node, nodeType, parent);
+      if (leaveScope) pending.push({ leaveScope });
 
       // A function-like macro defined inside a body is still a macro (#1838).
       if ((this.language === 'c' || this.language === 'cpp') && nodeType === 'preproc_function_def') {
@@ -8560,7 +8570,9 @@ export class TreeSitterExtractor {
         this.extractKotlinInfixCall(node);
       } else if (this.extractor!.extractBareCall) {
         const calleeName = this.extractor!.extractBareCall(node, this.source);
-        if (calleeName && this.nodeStack.length > 0) {
+        if (calleeName &&
+          !(this.rubyHeredocBindings?.get(node.id) ?? rubyBlockParameters?.has(calleeName)) &&
+          this.nodeStack.length > 0) {
           const callerId = this.nodeStack[this.nodeStack.length - 1];
           if (callerId) {
             this.unresolvedReferences.push({
@@ -8828,6 +8840,10 @@ export class TreeSitterExtractor {
       const step = pending.pop();
       if (!step) {
         this.nodeStack.pop();
+        continue;
+      }
+      if ('leaveScope' in step) {
+        step.leaveScope();
         continue;
       }
       const children = 'body' in step

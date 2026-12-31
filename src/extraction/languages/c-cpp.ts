@@ -259,13 +259,80 @@ const DECLARATOR_NON_NAME_PARTS: ReadonlySet<string> = new Set([
   'parameter_list', 'trailing_return_type', 'noexcept', 'throw_specifier', 'requires_clause',
 ]);
 
-/**
- * Single-argument macros are ambiguous without their definition (#1373).
- * Require a preceding local #define whose replacement uses its sole parameter
- * as the function declarator; registration, token-pasting, and K&R forms stay
- * untouched. Walk enclosing scopes, but never guess across conditional macros.
- */
+/** Recover only when a preceding local #define uses its parameter as the function name. */
 function recoverSingleArgMacroDefinedName(node: SyntaxNode, source: string): string | undefined {
+  const cached = SINGLE_ARG_MACRO_NAMES.get(node.tree);
+  if (cached instanceof Map) return cached.get(node.id);
+  const call = singleArgMacroCall(node);
+  if (!call) return undefined;
+
+  if (cached) {
+    if (cached.nodeId === node.id) return cached.name;
+    const names = singleArgMacroNames(node.tree.rootNode, source);
+    SINGLE_ARG_MACRO_NAMES.set(node.tree, names);
+    return names.get(node.id);
+  }
+
+  // C and C++ grammars use this token for both kinds of #define.
+  if (!/#[ \t]*define/.test(source)) {
+    SINGLE_ARG_MACRO_NAMES.set(node.tree, new Map());
+    return undefined;
+  }
+  const definition = singleArgMacroDefinitionBefore(node, getNodeText(call.macro, source));
+  const name = definition && definesSingleArgMacroName(definition, source)
+    ? getNodeText(call.argument, source)
+    : undefined;
+  SINGLE_ARG_MACRO_NAMES.set(node.tree, { nodeId: node.id, name });
+  return name;
+}
+
+const SINGLE_ARG_MACRO_NAMES = new WeakMap<
+  SyntaxNode['tree'], Map<number, string> | { nodeId: number; name: string | undefined }
+>();
+
+/** Read the first invocation's preceding siblings in each enclosing scope, skipping their subtrees. */
+function singleArgMacroDefinitionBefore(node: SyntaxNode, macroName: string): SyntaxNode | undefined {
+  const start = node.startIndex;
+  const end = node.endIndex;
+  const cursor = node.tree.rootNode.walk();
+  let definition: SyntaxNode | undefined;
+  try {
+    scopes: while (cursor.gotoFirstChild()) {
+      do {
+        if (cursor.endIndex >= end) {
+          const type = cursor.nodeType;
+          if (cursor.nodeId === node.id) return definition;
+          if (cursor.startIndex > start) break scopes;
+          if (type === 'preproc_else' || type.startsWith('preproc_elif')) definition = undefined;
+          continue scopes;
+        }
+        if (!cursor.nodeIsNamed) continue;
+        const type = cursor.nodeType;
+        if (type.startsWith('preproc_if')) {
+          definition = undefined;
+        } else if (type === 'preproc_function_def' || type === 'preproc_def' || type === 'preproc_call') {
+          const directive = cursor.currentNode;
+          if (singleArgMacroDirectiveName(directive, type) === macroName) {
+            definition = type === 'preproc_function_def' ? directive : undefined;
+          }
+        }
+      } while (cursor.gotoNextSibling());
+      break;
+    }
+    return undefined;
+  } finally {
+    cursor.delete();
+  }
+}
+
+/** The binding affected by #define or #undef. Other preprocessor calls have no binding. */
+function singleArgMacroDirectiveName(node: SyntaxNode, type: string): string | undefined {
+  if (type !== 'preproc_call') return getChildByField(node, 'name')?.text;
+  if (getChildByField(node, 'directive')?.text !== '#undef') return undefined;
+  return getChildByField(node, 'argument')?.text.trim();
+}
+
+function singleArgMacroCall(node: SyntaxNode): { macro: SyntaxNode; argument: SyntaxNode } | undefined {
   if (node.type !== 'function_definition') return undefined;
   const declarator = getChildByField(node, 'declarator');
   let macro: SyntaxNode | null = null;
@@ -285,27 +352,92 @@ function recoverSingleArgMacroDefinedName(node: SyntaxNode, source: string): str
     argument = param.namedChild(0);
     if (argument?.type !== 'type_identifier') return undefined;
   }
-  if (!macro || !argument) return undefined;
-  const macroName = getNodeText(macro, source);
-  for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
-    if (scope.type === 'preproc_else' || scope.type.startsWith('preproc_elif')) return undefined;
-    for (let prev = scope.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
-      if (prev.type.startsWith('preproc_if')) return undefined;
-      if (prev.type === 'preproc_call' && getChildByField(prev, 'directive')?.text === '#undef' &&
-          getChildByField(prev, 'argument')?.text.trim() === macroName) return undefined;
-      if (prev.type !== 'preproc_function_def' && prev.type !== 'preproc_def') continue;
-      if (getChildByField(prev, 'name')?.text !== macroName) continue;
-      const params = getChildByField(prev, 'parameters');
-      const param = params?.namedChild(0);
-      const value = getChildByField(prev, 'value');
-      if (params?.namedChildCount !== 1 || param?.type !== 'identifier' || !value) return undefined;
-      const replacement = getNodeText(value, source).replace(/\\\r?\n/g, ' ').trim();
-      const match = replacement.match(/^(?:[A-Za-z_][A-Za-z0-9_:]*\s+)+[*&\s]*([A-Za-z_]\w*)\s*\([^(){};#]*\)\s*$/);
-      if (!match || /\btypedef\b/.test(replacement) || match[1] !== param.text) return undefined;
-      return getNodeText(argument, source);
+  return macro && argument ? { macro, argument } : undefined;
+}
+
+function definesSingleArgMacroName(node: SyntaxNode, source: string): boolean {
+  const params = getChildByField(node, 'parameters');
+  const param = params?.namedChild(0);
+  const value = getChildByField(node, 'value');
+  if (params?.namedChildCount !== 1 || param?.type !== 'identifier' || !value) return false;
+  const replacement = getNodeText(value, source).replace(/\\\r?\n/g, ' ').trim();
+  const match = replacement.match(/^(?:[A-Za-z_][A-Za-z0-9_:]*\s+)+[*&\s]*([A-Za-z_]\w*)\s*\([^(){};#]*\)\s*$/);
+  return !!match && !/\btypedef\b/.test(replacement) && match[1] === param.text;
+}
+
+/**
+ * Read each scope in source order. A binding is usable only in the branch epoch
+ * that saw it. An #else or #elif hides outer bindings inside that branch, and an
+ * earlier #if hides them from following siblings. Undo a scope's own writes on
+ * exit so its definitions cannot reach other scopes.
+ */
+function singleArgMacroNames(root: SyntaxNode, source: string): Map<number, string> {
+  const names = new Map<number, string>();
+  type Binding = { epoch: number; definition: SyntaxNode; valid?: boolean };
+  const bindings = new Map<string, Binding>();
+  let nextEpoch = 0;
+
+  type Scope = { epoch: number; saved?: Map<string, Binding | undefined> };
+  const scopes: Scope[] = [{ epoch: 0 }];
+  const cursor = root.walk();
+  let leaving = false;
+  try {
+    if (!cursor.gotoFirstChild()) return names;
+    while (scopes.length) {
+      const scope = scopes[scopes.length - 1]!;
+      if (cursor.nodeIsNamed) {
+        const type = cursor.nodeType;
+        if (!leaving) {
+          if (bindings.size && type === 'function_definition') {
+            const child = cursor.currentNode;
+            const call = singleArgMacroCall(child);
+            if (call) {
+              const binding = bindings.get(getNodeText(call.macro, source));
+              if (binding?.epoch === scope.epoch &&
+                  (binding.valid ??= definesSingleArgMacroName(binding.definition, source))) {
+                names.set(child.id, getNodeText(call.argument, source));
+              }
+            }
+          }
+          if (cursor.gotoFirstChild()) {
+            const alternative = type === 'preproc_else' || type.startsWith('preproc_elif');
+            scopes.push({ epoch: alternative ? ++nextEpoch : scope.epoch });
+            continue;
+          }
+        }
+
+        // A directive or conditional affects the siblings after it.
+        if (type.startsWith('preproc_if')) {
+          scope.epoch = ++nextEpoch;
+        } else if (type === 'preproc_function_def' || type === 'preproc_def' || type === 'preproc_call') {
+          const child = cursor.currentNode;
+          const name = singleArgMacroDirectiveName(child, type);
+          if (name !== undefined) {
+            scope.saved ??= new Map();
+            if (!scope.saved.has(name)) scope.saved.set(name, bindings.get(name));
+            // Even an invalid redefinition masks an earlier one. Read its replacement if used.
+            if (type === 'preproc_function_def') bindings.set(name, { epoch: scope.epoch, definition: child });
+            else bindings.delete(name);
+          }
+        }
+      }
+
+      leaving = !cursor.gotoNextSibling();
+      if (leaving) {
+        scopes.pop();
+        if (scope.saved) {
+          for (const [name, previous] of scope.saved) {
+            if (previous === undefined) bindings.delete(name);
+            else bindings.set(name, previous);
+          }
+        }
+        cursor.gotoParent();
+      }
     }
+  } finally {
+    cursor.delete();
   }
-  return undefined;
+  return names;
 }
 
 /**
@@ -564,9 +696,24 @@ function extractCppReturnType(node: SyntaxNode, source: string): string | undefi
   return normalizeCppReturnType(getNodeText(typeNode, source));
 }
 
+/** C parses an implicit-int definition `f(void) { … }` as a type `f` and declarator `(void)`. */
+function implicitCIntFunctionName(node: SyntaxNode, source: string): string | undefined {
+  if (node.type !== 'function_definition') return undefined;
+  const declarator = getChildByField(node, 'declarator');
+  if (declarator?.type !== 'parenthesized_declarator') return undefined;
+  const type = getChildByField(node, 'type');
+  if (type?.type !== 'type_identifier') return undefined;
+  const parts = declarator.namedChildren.filter((child) => child.type !== 'comment');
+  const parameter = parts[0];
+  if (parts.length !== 1 || parameter?.type !== 'identifier' || getNodeText(parameter, source) !== 'void') return undefined;
+  return getNodeText(type, source);
+}
+
 export const cExtractor: LanguageExtractor = {
   resolveName: (node, source) =>
-    recoverSingleArgMacroDefinedName(node, source) ?? unnamedTypeVariableName(node, source),
+    recoverSingleArgMacroDefinedName(node, source) ??
+    implicitCIntFunctionName(node, source) ??
+    unnamedTypeVariableName(node, source),
   // A struct, union or enum defined in a declaration's type is documented by
   // the comment above the declaration.
   getDeclarationWrapper: (node) => definingDeclaration(node) ?? undefined,
@@ -592,7 +739,9 @@ export const cExtractor: LanguageExtractor = {
   bodyField: 'body',
   paramsField: 'parameters',
   isConst: isConstDeclaration,
-  getReturnType: extractCppReturnType,
+  // A proven macro takes precedence even for an invocation spelled MACRO(void).
+  getReturnType: (node, source, name) =>
+    name && implicitCIntFunctionName(node, source) === name ? undefined : extractCppReturnType(node, source),
   resolveTypeAliasKind: (node, _source) => {
     // C typedef: `typedef enum { ... } name;` or `typedef struct { ... } name;`
     // The inner enum_specifier/struct_specifier is anonymous, but we want the typedef name
@@ -1368,6 +1517,67 @@ export function maskCppRawStrings(source: string): { source: string; restore: (b
 }
 
 /**
+ * A call scanner starts just after its own opener, even inside a quote that
+ * an earlier candidate would skip. After a file's worth of direct scans,
+ * compute each suffix's first closing parenthesis at depth one. A nested
+ * opener jumps past its own close, and a quote jumps past its matching quote.
+ * Zero marks a suffix that never closes.
+ */
+function macroCallEnds(source: string, skipQuotes: boolean): (open: number) => number {
+  let remaining = source.length;
+  let ends: Uint32Array | undefined;
+  return (open) => {
+    if (!ends && remaining <= 0) {
+      ends = new Uint32Array(source.length + 1);
+      let doubleEnd = 0;
+      let singleEnd = 0;
+      let doubleEndAfterEscape = 0;
+      let singleEndAfterEscape = 0;
+      for (let i = source.length - 1; i > open; i--) {
+        const previousDoubleEnd = doubleEnd;
+        const previousSingleEnd = singleEnd;
+        let end = ends[i + 1]!;
+        const c = source[i];
+        if (c === '(') end = ends[end]!;
+        else if (c === ')') end = i + 1;
+        else if (skipQuotes) {
+          if (c === '"') {
+            end = ends[doubleEnd]!;
+            doubleEnd = i + 1;
+          } else if (c === "'") {
+            end = ends[singleEnd]!;
+            singleEnd = i + 1;
+          } else if (c === '\\') {
+            doubleEnd = doubleEndAfterEscape;
+            singleEnd = singleEndAfterEscape;
+          }
+        }
+        ends[i] = end;
+        doubleEndAfterEscape = previousDoubleEnd;
+        singleEndAfterEscape = previousSingleEnd;
+      }
+    }
+    if (ends) return ends[open + 1]!;
+
+    let depth = 1;
+    let i = open + 1;
+    for (; i < source.length; i++) {
+      const c = source[i];
+      if (skipQuotes && (c === '"' || c === "'")) {
+        i++;
+        while (i < source.length && source[i] !== c) {
+          if (source[i] === '\\') i++;
+          i++;
+        }
+      } else if (c === '(') depth++;
+      else if (c === ')' && --depth === 0) break;
+    }
+    remaining -= i - open;
+    return i < source.length ? i + 1 : 0;
+  };
+}
+
+/**
  * Blank annotation-style macro invocations that decorate a declaration but carry
  * NO terminating semicolon — the pervasive Unreal-Engine reflection markup
  * (`UPROPERTY(...)`, `UFUNCTION(...)`, `UCLASS(...)`, `GENERATED_BODY()`,
@@ -1416,33 +1626,15 @@ export function blankCppAnnotationMacroCalls(source: string, options: { keepCRet
   if (!/^[ \t]*[A-Z][A-Z0-9_]{2,}\s*\(/m.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, true);
   let chars: string[] | null = null;
   const re = /^([ \t]*)([A-Z][A-Z0-9_]{2,})(\s*)\(/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
     const macroStart = m.index + (m[1] ?? '').length; // skip leading indent
     const open = m.index + m[0].length - 1; // index of the opening '('
-    let i = open;
-    let depth = 0;
-    let end = -1;
-    for (; i < source.length; i++) {
-      const c = source[i];
-      if (c === '"' || c === "'") {
-        const quote = c;
-        i++;
-        while (i < source.length && source[i] !== quote) {
-          if (source[i] === '\\') i++;
-          i++;
-        }
-        continue;
-      }
-      if (c === '(') depth++;
-      else if (c === ')') {
-        depth--;
-        if (depth === 0) { end = i + 1; break; }
-      }
-    }
-    if (end < 0) continue;
+    const end = callEnd(open);
+    if (end === 0) continue;
     let j = end;
     while (j < source.length && /\s/.test(source[j] as string)) j++;
     const after = source[j];
@@ -1763,31 +1955,13 @@ export function blankCppInlineAnnotationMacros(source: string): string {
   if (!/\b(?:UMETA|UPARAM|UE_DEPRECATED)/.test(source)) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, true);
   let chars: string[] | null = null;
   const re = new RegExp(CPP_INLINE_ANNOTATION_RE.source, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
-    let i = m.index + m[0].length - 1; // index of the opening '('
-    let depth = 0;
-    let end = -1;
-    for (; i < source.length; i++) {
-      const c = source[i];
-      if (c === '"' || c === "'") {
-        const quote = c;
-        i++;
-        while (i < source.length && source[i] !== quote) {
-          if (source[i] === '\\') i++;
-          i++;
-        }
-        continue;
-      }
-      if (c === '(') depth++;
-      else if (c === ')') {
-        depth--;
-        if (depth === 0) { end = i + 1; break; }
-      }
-    }
-    if (end < 0) continue;
+    const end = callEnd(m.index + m[0].length - 1);
+    if (end === 0) continue;
     chars ??= source.split('');
     for (let k = m.index; k < end; k++) {
       if (chars[k] !== '\n' && chars[k] !== '\r') chars[k] = ' ';
@@ -2890,6 +3064,36 @@ export function blankCNamedVariadicDefineDots(source: string): string {
   return changed ? lines.join('\n') : source;
 }
 
+function holdsCDesignator(args: string): boolean {
+  // Match fields and simple brackets directly. Capture a second '[' in
+  // a bracket candidate before its first ']' to switch to the bounded scan.
+  const match = /(?:^|[,{(\s])(?:\.[A-Za-z_]\w*\s*=[^=]|\[[^[\]]+(?:\]\s*=[^=]|(\[))|(\[\[))/.exec(args);
+  if (!match) return false;
+  if (!(match[1] || match[2])) return true;
+
+  const candidates = /(?:^|[,{(\s])(?:\.|\[)/g;
+  const field = /\.[A-Za-z_]\w*\s*=[^=]/y;
+  const assignment = /\s*=[^=]/y;
+  let bracketSearchFrom = 0;
+  candidates.lastIndex = match.index;
+  while (candidates.test(args)) {
+    const start = candidates.lastIndex - 1;
+    if (args[start] === '.') {
+      field.lastIndex = start;
+      if (field.test(args)) return true;
+    } else if (start >= bracketSearchFrom) {
+      // Only the first eligible '[' before a ']' can give a new answer.
+      // Later '[' candidates see the same suffix, or have empty brackets.
+      const close = args.indexOf(']', start + 1);
+      bracketSearchFrom = close === -1 ? args.length : close + 1;
+      if (close <= start + 1) continue;
+      assignment.lastIndex = close + 1;
+      if (assignment.test(args)) return true;
+    }
+  }
+  return false;
+}
+
 /** C source pre-processing: neutralize `#ifdef __cplusplus` compat-guard
  * bodies (invisible to a C compiler; `extern "C" {` otherwise errors every
  * public header), blank declaration-markup macro calls and lone macro lines
@@ -2925,24 +3129,27 @@ export function blankCDesignatedMacroArgs(source: string): string {
   if (source.indexOf('=') === -1) return source;
   const rawStrings = maskCppRawStrings(source);
   source = rawStrings.source;
+  const callEnd = macroCallEnds(source, false);
   let out: string[] | null = null;
   const re = /^[ \t]*([A-Z_][A-Z0-9_]*)\s*\(/gm;
+  const statementEnd = /\s*;/y;
+  let designatorMissEnd = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source))) {
     const open = m.index + m[0].length - 1;
-    let depth = 1;
-    let i = open + 1;
-    for (; i < source.length && depth > 0; i++) {
-      const c = source[i];
-      if (c === '(') depth++;
-      else if (c === ')') depth--;
-    }
-    if (depth !== 0) continue;
-    const close = i - 1;
+    const end = callEnd(open);
+    if (end === 0) continue;
+    const close = end - 1;
+    // A nested call starts after '(' (an allowed designator boundary) and
+    // closes earlier, so it cannot contain a designator missed by its parent.
+    if (close <= designatorMissEnd) continue;
+    statementEnd.lastIndex = end;
+    if (!statementEnd.test(source)) continue;
     const args = source.slice(open + 1, close);
-    // A designator at argument depth: `.name =` or `[index] =`.
-    if (!/(^|[,{(\s])(\.[A-Za-z_]\w*|\[[^\]]+\])\s*=[^=]/.test(args)) continue;
-    if (!/^\s*;/.test(source.slice(close + 1))) continue;
+    if (!holdsCDesignator(args)) {
+      designatorMissEnd = close;
+      continue;
+    }
     out ??= source.split('');
     for (let k = open + 1; k < close; k++) if (out[k] !== '\n') out[k] = ' ';
     re.lastIndex = close;

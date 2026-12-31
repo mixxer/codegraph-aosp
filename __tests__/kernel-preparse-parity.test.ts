@@ -139,9 +139,13 @@ import { renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved
 import { commonJsRequireRefs } from '../src/extraction/commonjs-requires';
 import { kernelMintsCppMacroMethods, kernelMintedCppMacroMethods } from '../src/extraction/kernel';
 import { cppMacroMethodsReference } from './cpp-macro-methods-reference';
-import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { appendCppMacroMethods } from '../src/extraction/languages/cpp-macro-methods';
 import { pushAll } from '../src/utils';
+import {
+  blankCDesignatedMacroArgs,
+  blankCppAnnotationMacroCalls,
+  blankCppInlineAnnotationMacros,
+} from '../src/extraction/languages/c-cpp';
 
 const KERNEL_PATH = path.join(
   __dirname,
@@ -459,6 +463,189 @@ describe.each([['LF', '\n'], ['CRLF', '\r\n']])('multiline CUDA and Metal annota
     const raw = 'auto r = R"(x)";' + eol;
     expect.soft(hook('cpp', file, text)).toBe(want);
     expect(hook('cpp', file, text + raw)).toBe(want + raw);
+  });
+});
+
+describe.each([['ASCII', ''], ['wide', '/* λ😀 */\r\n']])('unclosed macro calls in %s text', (_, prefix) => {
+  const cases = [
+    {
+      name: 'blank_cpp_annotation_macro_calls',
+      run: blankCppAnnotationMacroCalls,
+      header: prefix,
+      unclosed: 'FOO(\r\n',
+      inner: String.raw`  BAR("a\" ) (", "two\\", ')', nested(1)` + '\r\n) int value;\r\n',
+      tail: ' int value;\r\n',
+      blanked: (text: string) => '  ' + text.slice(2).replace(/[^\r\n]/g, ' '),
+    },
+    {
+      name: 'blank_cpp_inline_annotation_macros',
+      run: blankCppInlineAnnotationMacros,
+      header: prefix,
+      unclosed: 'UPARAM(\r\n',
+      inner: String.raw`UMETA("a\" ) (", "two\\", ')', nested(1)` + '\r\n) int value;\r\n',
+      tail: ' int value;\r\n',
+      blanked: (text: string) => text.replace(/[^\r\n]/g, ' '),
+    },
+    {
+      name: 'blank_c_designated_macro_args',
+      run: blankCDesignatedMacroArgs,
+      header: prefix + 'int x = 1;\r\n',
+      unclosed: 'FOO(\r\n',
+      inner: 'BAR(.member = "(", nested(1),\r\n .other = 2\r\n));\r\n',
+      tail: ');\r\n',
+      blanked: (text: string) => 'BAR(' + text.slice(4).replace(/[^\n]/g, ' '),
+    },
+  ];
+
+  describe.each(cases)('$name', ({ name, run, header, unclosed, inner, tail, blanked }) => {
+    const raw = 'const char *raw = R"x(\r\nFOO(()\r\nUPARAM(()\r\n)x";\r\n';
+    const outer = header + unclosed.repeat(4) + raw;
+    const expected = outer + blanked(inner.slice(0, -tail.length)) + tail;
+    const nested = outer + inner;
+    const checkGrowth = (preprocess: (source: string) => unknown, time?: (source: string) => number) => {
+      const measure = (count: number) => {
+        const source = header + unclosed.repeat(count);
+        expect(preprocess(source)).toBe(source);
+        if (time) return time(source);
+        return Math.min(...[1, 2, 3].map(() => {
+          const start = performance.now();
+          preprocess(source);
+          return performance.now() - start;
+        }));
+      };
+      const small = measure(1500);
+      const large = measure(12000);
+      expect(large, `${small.toFixed(2)} ms at 1500 calls, ${large.toFixed(2)} ms at 12000`).toBeLessThan(Math.max(20, small * 24));
+    };
+
+    it('keeps the unmatched opener and rewrites the balanced inner call in TypeScript', () => {
+      expect(run(nested)).toBe(expected);
+    });
+
+    it.skipIf(!kernelBuilt)('keeps the unmatched opener and rewrites the balanced inner call in the kernel', () => {
+      expect(step(name, nested)).toBe(expected);
+    });
+
+    it('scales with the number of unmatched calls in TypeScript', () => checkGrowth(run), 10000);
+    it.skipIf(!kernelBuilt)('scales with the number of unmatched calls in the kernel', () => {
+      checkGrowth(
+        (source) => step(name, source),
+        (source) => getKernel()!.debugPreParseStepTime!(name, source, '', 3),
+      );
+    }, 10000);
+  });
+});
+
+it('bounds designated macro argument scans for balanced nested calls', () => {
+  const source = 'OUTER(\n' + 'INNER(\n'.repeat(512) + 'x = 1\n' + ');\n'.repeat(513);
+  let scanned = 0;
+  let result: string;
+  const slice = String.prototype.slice;
+  String.prototype.slice = function (this: string, start: number, end?: number): string {
+    if (this.valueOf() === source) scanned += (end ?? source.length) - start;
+    return slice.call(this, start, end);
+  };
+  try {
+    result = blankCDesignatedMacroArgs(source);
+  } finally {
+    String.prototype.slice = slice;
+  }
+  expect(result).toBe(source);
+  expect(scanned).toBeLessThanOrEqual(source.length);
+});
+
+it('bounds designated macro argument scans for unmatched brackets in one call', () => {
+  const args = 'value = 1, ' + '[ '.repeat(512);
+  const source = `OUTER(${args});\nLATER([0] = 1);\n`;
+  let scanned = 0;
+  let result: string;
+  const indexOf = String.prototype.indexOf;
+  String.prototype.indexOf = function (this: string, needle: string, position = 0): number {
+    if (needle === ']' && this.valueOf() === args) scanned += args.length - position;
+    return indexOf.call(this, needle, position);
+  };
+  const test = RegExp.prototype.test;
+  RegExp.prototype.test = function (input: string): boolean {
+    // The original matcher reads to the end for each eligible '[' in these arguments.
+    if (input === args && this.source.includes(String.raw`\[[^\]]+\]`)) {
+      for (let i = input.indexOf('['); i !== -1; i = input.indexOf('[', i + 1)) {
+        scanned += input.length - i;
+      }
+    }
+    return test.call(this, input);
+  };
+  try {
+    result = blankCDesignatedMacroArgs(source);
+  } finally {
+    RegExp.prototype.test = test;
+    String.prototype.indexOf = indexOf;
+  }
+  expect(result).toBe(`OUTER(${args});\nLATER(       );\n`);
+  expect(scanned).toBeLessThanOrEqual(source.length);
+});
+
+it.skipIf(!kernelBuilt)('scales for unmatched brackets in one kernel macro call', () => {
+  const name = 'blank_c_designated_macro_args';
+  const measure = (count: number) => {
+    const source = `OUTER(value = 1, ${'[ '.repeat(count)});\n`;
+    expect(step(name, source)).toBe(source);
+    return getKernel()!.debugPreParseStepTime!(name, source, '', 3);
+  };
+  const small = measure(2000);
+  const large = measure(16000);
+  expect(large, `${small.toFixed(2)} ms at 2000 brackets, ${large.toFixed(2)} ms at 16000`).toBeLessThan(Math.max(20, small * 24));
+}, 10000);
+
+describe('bracket designators in macro arguments', () => {
+  const cases = [
+    ['[] = 1', false],
+    ['[x] == 1, [] = 1', false],
+    ['[x]\u0085= 1', false],
+    ['[x] =', false],
+    ['[ [x]\r\n\uFEFF= 😀', true],
+    ['[x] == 1, [y]\u00a0= =1', true],
+    ['[x .field = 1] == 2', true],
+    ['[x .field = 1', true],
+    ['" [x] = 1"', true],
+    ['/* [λ] = 😀 */', true],
+    ['ordinary = 1, R"tag([x] = 1)tag"', false],
+  ] as const;
+  const call = (args: string) => `OUTER(${args});\r\n`;
+  const source = cases.map(([args]) => call(args)).join('');
+  const expected = cases.map(([args, blank]) => call(blank ? args.replace(/[^\n]/g, ' ') : args)).join('');
+
+  it('keeps exact output in TypeScript', () => {
+    expect(blankCDesignatedMacroArgs(source)).toBe(expected);
+  });
+
+  it.skipIf(!kernelBuilt)('keeps exact output in the kernel', () => {
+    expect(step('blank_c_designated_macro_args', source)).toBe(expected);
+  });
+});
+
+describe('balanced designated macro arguments', () => {
+  const raw = 'R"tag(\r\nFAKE(.hidden = 5);\r\n)tag"';
+  const first = '.field = /* λ😀 */ 2';
+  const second = '[2] = "café"';
+  const wrapped = '\r\nINNER(.nested = 1);\r\n';
+  const lines = (a: string, b: string, c: string) => [
+    'OUTER(',
+    `RAW(${raw});`,
+    'KEEP(ordinary = 1);',
+    `FIRST(${a});`,
+    `SECOND(${b});`,
+    ') declaration;',
+    `WRAPPED(${c});`,
+  ].join('\r\n');
+  const source = lines(first, second, wrapped);
+  const expected = lines(first.replace(/[^\n]/g, ' '), second.replace(/[^\n]/g, ' '), wrapped.replace(/[^\n]/g, ' '));
+
+  it('keeps exact output for nested and sibling calls in TypeScript', () => {
+    expect(blankCDesignatedMacroArgs(source)).toBe(expected);
+  });
+
+  it.skipIf(!kernelBuilt)('keeps exact output for nested and sibling calls in the kernel', () => {
+    expect(step('blank_c_designated_macro_args', source)).toBe(expected);
   });
 });
 

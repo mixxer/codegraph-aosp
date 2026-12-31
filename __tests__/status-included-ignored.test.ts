@@ -134,6 +134,51 @@ describe('status sees changes to gitignored source that `include` brings in (#30
     expect(cg!.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
   });
 
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)(
+    'keeps only in-scope AOSP vendor files with denied access, including during Git fast status', async () => {
+      const keep = 'vendor/platform/hidden/keep.ts';
+      const excluded = 'vendor/platform/excluded.ts';
+      const revoked = 'vendor/platform/revoked.ts';
+      const replaced = 'vendor/platform/replaced.ts';
+      const config = path.join(dir, 'codegraph.json');
+      write('.gitignore', 'local/\nvendor/\n');
+      write('codegraph.json', JSON.stringify({ include: ['local/', 'vendor/**'], exclude: ['local/generated/'] }));
+      for (const file of [keep, excluded, revoked, replaced]) write(file, 'export const source = 1;');
+      git('add', '--', '.gitignore', 'codegraph.json');
+      git('commit', '-qm', 'vendor scope');
+      await cg!.sync();
+      for (const file of [keep, excluded, revoked, replaced]) expect(cg!.getFile(file)).not.toBeNull();
+      expect(cg!.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
+
+      const stamp = fs.statSync(config).mtimeMs;
+      write('codegraph.json', JSON.stringify({
+        include: ['local/', '**/*.ts', keep, excluded, replaced],
+        exclude: ['local/generated/', excluded],
+      }));
+      const later = new Date(stamp + 2_000);
+      fs.utimesSync(config, later, later);
+      fs.unlinkSync(path.join(dir, replaced));
+      fs.mkdirSync(path.join(dir, replaced));
+      const hidden = path.dirname(path.join(dir, keep));
+      const mode = fs.statSync(hidden).mode & 0o777;
+      fs.chmodSync(hidden, 0);
+      try {
+        expect(() => fs.statSync(path.join(dir, keep))).toThrow(expect.objectContaining({ code: 'EACCES' }));
+        const pending = cg!.getChangedFiles();
+        expect({ ...pending, removed: pending.removed.sort() }).toEqual({
+          added: [], modified: [], removed: [excluded, revoked, replaced].sort(),
+        });
+      } finally {
+        fs.chmodSync(hidden, mode);
+      }
+
+      await cg!.sync();
+      expect(cg!.getFile(keep)).not.toBeNull();
+      for (const file of [excluded, revoked, replaced]) expect(cg!.getFile(file)).toBeNull();
+      expect(cg!.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
+    },
+  );
+
   it('leaves a rewrite of the same bytes alone', () => {
     const file = path.join(dir, 'local/A.java');
     fs.writeFileSync(file, fs.readFileSync(file));

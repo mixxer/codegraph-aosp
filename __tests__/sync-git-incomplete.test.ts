@@ -89,6 +89,10 @@ describe('full sync with incomplete Git listings', () => {
     fs.chmodSync(denied, mode);
     try {
       expect(git('ls-files', '-z', '-o', '--exclude-standard').split('\0')).not.toContain(`${inner}/`);
+      const pending = indexed.getChangedFiles();
+      expect({ ...pending, removed: pending.removed.sort() }).toEqual({
+        added: [], modified: [], removed: [revoked, excluded, ...(mode === 0o111 ? [deleted] : [])].sort(),
+      });
       const result = await indexed.sync();
       expect(indexed.getFile(keep)).toBeTruthy();
       expect(indexed.getFile(revoked)).toBeFalsy();
@@ -123,6 +127,43 @@ describe('full sync with incomplete Git listings', () => {
     const result = await indexed.sync();
     expect(result.removedFilePaths?.sort()).toEqual([deleted, ignored]);
     expect(result.permissionDeniedPaths ?? []).toEqual([]);
+    expect(outgoingCalls(indexed, caller, 'invoke')).toEqual(['value']);
+  });
+
+  it('removes an unstaged deletion without retrying the missing file', async () => {
+    git('add', '--', source);
+    const indexed = CodeGraph.initSync(root);
+    graph = indexed;
+    expect((await indexed.indexAll()).success).toBe(true);
+    expect(indexed.getFile(source)).toBeTruthy();
+    expect(outgoingCalls(indexed, caller, 'invoke')).toEqual(['value']);
+
+    fs.unlinkSync(path.join(root, source));
+    expect(git('ls-files', '-z', '--cached').split('\0')).toContain(source);
+    expect(git('ls-files', '-z', '--deleted').split('\0')).toContain(source);
+    expect(indexed.getChangedFiles()).toEqual({ added: [], modified: [], removed: [source] });
+
+    const removed = await indexed.sync();
+    expect(removed).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 1 });
+    expect(removed.removedFilePaths).toEqual([source]);
+    expect.soft(removed.failedFilePaths ?? []).toEqual([]);
+    expect(removed.permissionDeniedPaths ?? []).toEqual([]);
+    expect(indexed.getFile(source)).toBeFalsy();
+    expect(indexed.getNodesInFile(source)).toEqual([]);
+    expect(outgoingCalls(indexed, caller, 'invoke')).toEqual([]);
+    expect(indexed.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
+
+    const unchanged = await indexed.sync();
+    expect(unchanged).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+    expect.soft(unchanged.failedFilePaths ?? []).toEqual([]);
+    expect(indexed.getChangedFiles()).toEqual({ added: [], modified: [], removed: [] });
+
+    write(source, 'export function value() { return 42; }');
+    expect(indexed.getChangedFiles()).toEqual({ added: [source], modified: [], removed: [] });
+    const restored = await indexed.sync();
+    expect(restored).toMatchObject({ filesAdded: 1, filesModified: 0, filesRemoved: 0 });
+    expect(restored.failedFilePaths ?? []).toEqual([]);
+    expect(indexed.getFile(source)).toBeTruthy();
     expect(outgoingCalls(indexed, caller, 'invoke')).toEqual(['value']);
   });
 

@@ -38,16 +38,17 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
 } from './types';
 import {
   getMcpServerConfig,
-  installWithFileTracking,
+  writeWithFileTracking,
   isPromptHookCommand,
   PROMPT_HOOK_FORMS,
-  removeFileUnlessLinked,
+  removeEmptyConfigFile,
   removeInstructionsEntry,
   upsertInstructionsEntry,
   writeJsonFile,
@@ -123,7 +124,7 @@ class CodexTarget implements AgentTarget {
   }
 
   install(loc: Location, opts: InstallOptions): WriteResult {
-    return installWithFileTracking(opts, (files) => {
+    return writeWithFileTracking(opts, (files) => {
       const notes: string[] = [];
 
       const mcp = writeTomlTable(tomlConfigPath(loc), TOML_HEADER, buildCodegraphBlock());
@@ -145,6 +146,9 @@ class CodexTarget implements AgentTarget {
       } else if (opts.promptHook === false) {
         const removed = removePromptHookEntry(loc);
         if (removed.action === 'removed') files.push(removed);
+        if (removed.action === 'config-remove-failed') {
+          notes.push(`Could not remove the CodeGraph prompt hook from ${removed.path}. Check its directory permissions and run \`codegraph install\` again.`);
+        }
       }
 
       if (loc === 'local') notes.push(trustNote());
@@ -152,20 +156,16 @@ class CodexTarget implements AgentTarget {
     });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
-    const notes: string[] = [];
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files, notes) => {
+      const mcp = deleteTomlTable(tomlConfigPath(loc), TOML_HEADER);
+      files.push(mcp.file);
+      if (mcp.note) notes.push(mcp.note);
+      files.push(removeInstructionsEntry(instructionsPath(loc)));
 
-    const mcp = deleteTomlTable(tomlConfigPath(loc), TOML_HEADER);
-    files.push(mcp.file);
-    if (mcp.note) notes.push(mcp.note);
-
-    files.push(removeInstructionsEntry(instructionsPath(loc)));
-
-    const hook = removePromptHookEntry(loc);
-    if (hook.action === 'removed') files.push(hook);
-
-    return notes.length > 0 ? { files, notes } : { files };
+      const hook = removePromptHookEntry(loc);
+      if (hook.action === 'removed' || hook.action === 'config-remove-failed') files.push(hook);
+    });
   }
 
   printConfig(loc: Location): string {
@@ -364,8 +364,8 @@ export function removePromptHookEntry(loc: Location): WriteResult['files'][numbe
   if (kept.length > 0) json.hooks.UserPromptSubmit = kept;
   else delete json.hooks.UserPromptSubmit;
   if (Object.keys(json.hooks).length === 0) delete json.hooks;
-  if (Object.keys(json).length === 0) removeFileUnlessLinked(file, '{}\n');
-  else writeJsonFile(file, json);
+  if (Object.keys(json).length === 0) return removeEmptyConfigFile(file, '{}\n');
+  writeJsonFile(file, json);
   return { path: file, action: 'removed' };
 }
 
