@@ -218,36 +218,106 @@ function matchesLease(current: WriterLockInfo | null, expected: WriterLockInfo):
     current.processBirth === expected.processBirth;
 }
 
+const REBUILD_MARKER_RETRY_DELAYS_MS = [5, 10, 20, 40, 80];
+
+interface RebuildIndexIdentity {
+  directory: fs.BigIntStats;
+  database: fs.BigIntStats | undefined;
+}
+
+function readRebuildIndexIdentity(pidPath: string): RebuildIndexIdentity | undefined {
+  const directoryPath = path.dirname(pidPath);
+  try {
+    const directory = fs.statSync(directoryPath, { bigint: true });
+    const database = readDatabaseStat(path.join(directoryPath, 'codegraph.db'));
+    if (!directory.isDirectory() || directory.ino === 0n || database === null ||
+        (database && (!database.isFile() || database.ino === 0n))) return undefined;
+    // A missing database is meaningful only while the directory still exists.
+    if (!isSameWriterEntry(fs.statSync(directoryPath, { bigint: true }), directory)) return undefined;
+    return { directory, database };
+  } catch {
+    return undefined;
+  }
+}
+
+function matchesRebuildIndex(current: RebuildIndexIdentity | undefined, expected: RebuildIndexIdentity): boolean {
+  return !!current && isSameWriterEntry(current.directory, expected.directory) &&
+    (expected.database ? isSameWriterEntry(current.database, expected.database) : current.database === undefined);
+}
+
 function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: StaleWriterRetry): SlotAcquireResult {
-  const withSlotGuard = <T>(operation: () => T): T => writerSlot
-    ? withWriterGuard(pidPath, operation)
-    : new FileLock(`${pidPath}.break`).withLock(operation);
+  const withSlotGuard = <T>(operation: () => T): T => {
+    if (writerSlot) return withWriterGuard(pidPath, operation);
+    const guardPath = `${pidPath}.break`;
+    if (mode !== 'rebuild') return new FileLock(guardPath).withLock(operation);
+
+    // A stranded guard blocks the next rebuild attempt. Retry cleanup only
+    // for this acquisition, even if another guard has the same PID.
+    const guard = new FileLock(guardPath, randomUUID());
+    guard.acquire();
+    try {
+      return operation();
+    } finally {
+      guard.releaseTaggedGuard();
+    }
+  };
   const taken = (): WriterAcquireResult => ({ kind: 'taken', existing: readLockAt(pidPath), pidPath });
-  const attempt = (): WriterAcquireResult => {
+  const attempt = (rebuildIndex?: RebuildIndexIdentity, createRetry = 0): WriterAcquireResult => {
     const info = withOwnBirth({ pid: process.pid, mode, startedAt: Date.now(), ready: false });
-    const tmp = `${pidPath}.${process.pid}.tmp`;
     const record = encode(info);
     const acquired = (): WriterAcquireResult => ({ kind: 'acquired', pidPath, info });
-    const linked = linkLockFile(pidPath, tmp, record, 0o600);
-    if (linked !== undefined) return linked ? acquired() : taken();
+    if (!rebuildIndex) {
+      const linked = linkLockFile(pidPath, `${pidPath}.${process.pid}.tmp`, record, 0o600);
+      if (linked !== undefined) return linked ? acquired() : taken();
+    }
 
     // Keep stale cleanup out between exclusive create and the PID write.
     let entered = false;
+    let opened = false;
+    let published: fs.BigIntStats | undefined;
+    let result: WriterAcquireResult;
     try {
-      return withSlotGuard(() => {
+      result = withSlotGuard(() => {
+        if (rebuildIndex && !matchesRebuildIndex(readRebuildIndexIdentity(pidPath), rebuildIndex)) return taken();
         entered = true;
         const fd = fs.openSync(pidPath, 'wx', 0o600);
+        opened = true;
         try {
           fs.writeSync(fd, record);
+          // Capture the exact marker for cleanup if the index changes before handoff.
+          if (rebuildIndex) published = fs.fstatSync(fd, { bigint: true });
           return acquired();
         } finally {
           fs.closeSync(fd);
         }
       });
     } catch (error) {
-      if (!entered || (error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
+      // After a delayed unlink, Windows can still refuse the replacement create.
+      // Wait outside the guard and recheck the same index. Once open succeeds,
+      // even a partial write belongs to this attempt and must not be retried.
+      const delay = REBUILD_MARKER_RETRY_DELAYS_MS[createRetry];
+      if (rebuildIndex && entered && !opened && delay !== undefined && retryableWriterError(error)) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+        return attempt(rebuildIndex, createRetry + 1);
+      }
+      if (rebuildIndex || !entered || (error as NodeJS.ErrnoException).code === 'EEXIST') return taken();
       throw error;
     }
+    if (rebuildIndex && result.kind === 'acquired') {
+      const ownsMarker = () => {
+        try {
+          return !!published?.ino && isSameWriterEntry(statWriterEntry(pidPath), published) &&
+            matchesLease(readLockAt(pidPath, true), info) && isSameWriterEntry(statWriterEntry(pidPath), published);
+        } catch {
+          return false;
+        }
+      };
+      if (!matchesRebuildIndex(readRebuildIndexIdentity(pidPath), rebuildIndex) || !ownsMarker()) {
+        releaseOwnedFileSync(pidPath, ownsMarker);
+        return taken();
+      }
+    }
+    return result;
   };
 
   let result: WriterAcquireResult;
@@ -282,36 +352,56 @@ function acquireSlot(pidPath: string, mode: string, writerSlot = false, retry?: 
 
   // Two readers can both see a stale writer. Serialize the recheck and unlink
   // so a late reader cannot delete the winner's live record (#2979).
-  try {
-    const cleared = withSlotGuard(() => {
-      const entry = existing ? statWriterEntry(pidPath) : undefined;
-      const raw = readRegularFileSync(pidPath, 'utf8', 4096);
-      const current = decodeWriterLockInfo(raw);
-      if (current && (!existing || !matchesLease(current, existing) || writerOwner(current) !== 'stale')) return false;
-      if (!current && existing) return false;
-      if (existing) {
-        // Checking a process can take time. A replacement file belongs to
-        // a new lease, even on the first attempt or with identical contents.
-        if (!entry?.isFile() || !isSameWriterEntry(statWriterEntry(pidPath), entry) ||
-            (retry?.record && (retry.record.raw !== raw || !isSameWriterEntry(entry, retry.record.entry)))) return false;
-      }
-      try {
-        fs.unlinkSync(pidPath);
-      } catch (error) {
-        if (retry && entry && (error as NodeJS.ErrnoException).code === 'EBUSY') {
-          retry.record = { entry, raw };
-          retry.busy = true;
-          return false;
+  const retryRebuild = !writerSlot && mode === 'rebuild' && existing?.mode === 'rebuild';
+  let rebuildRetry: { entry: fs.BigIntStats; raw: string; index: RebuildIndexIdentity } | undefined;
+  for (let attemptNumber = 0; ; attemptNumber++) {
+    const delay = retryRebuild ? REBUILD_MARKER_RETRY_DELAYS_MS[attemptNumber] : undefined;
+    try {
+      const outcome = withSlotGuard(() => {
+        const index = retryRebuild ? readRebuildIndexIdentity(pidPath) : undefined;
+        if ((retryRebuild && !index) || (rebuildRetry && !matchesRebuildIndex(index, rebuildRetry.index))) return 'taken';
+        const entry = existing ? statWriterEntry(pidPath) : undefined;
+        // Preserve every byte for a rebuild retry, including invalid UTF-8.
+        const raw = readRegularFileSync(pidPath, retryRebuild ? 'latin1' : 'utf8', 4096);
+        const current = decodeWriterLockInfo(retryRebuild ? Buffer.from(raw, 'latin1').toString('utf8') : raw);
+        if (current && (!existing || !matchesLease(current, existing) || writerOwner(current) !== 'stale')) return 'taken';
+        if (!current && existing) return 'taken';
+        if (existing) {
+          // Checking a process can take time. A replacement file belongs to
+          // a new lease, even on the first attempt or with identical contents.
+          const previous = rebuildRetry ?? retry?.record;
+          if (!entry?.isFile() || !isSameWriterEntry(statWriterEntry(pidPath), entry) ||
+              (previous && (previous.raw !== raw || !isSameWriterEntry(entry, previous.entry)))) return 'taken';
         }
-        throw error;
-      }
-      return true;
-    });
-    if (!cleared) return taken();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return taken();
+        try {
+          fs.unlinkSync(pidPath);
+        } catch (error) {
+          if (entry && index && delay !== undefined && retryableWriterError(error)) {
+            rebuildRetry ??= { entry, raw, index };
+            return 'retry';
+          }
+          if (retry && entry && (error as NodeJS.ErrnoException).code === 'EBUSY') {
+            retry.record = { entry, raw };
+            retry.busy = true;
+            return 'taken';
+          }
+          throw error;
+        }
+        return 'cleared';
+      });
+      if (outcome === 'cleared') break;
+      if (outcome === 'taken' || delay === undefined) return taken();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+      return taken();
+    }
+    // Windows can briefly refuse deletion. Wait outside the guard so the
+    // other process can close the file, then recheck ownership under guard.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
   }
-  return attempt();
+  // A vanished marker can be the gap before another contender publishes. A
+  // delayed claim may use that gap only if the same index is still there.
+  return attempt(rebuildRetry?.index);
 }
 
 /**
@@ -769,6 +859,65 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
   // are short-lived holders, not a server that stays.
   if (lock.mode !== 'direct' && lock.mode !== 'fallback') return null;
   return writerOwner(lock) === 'stale' ? null : lock;
+}
+
+/** A single default project's rebuild marker, held only by its serving engine. */
+export interface DeadRebuildMarker {
+  file: string;
+  entry: fs.BigIntStats;
+  raw: Buffer;
+}
+
+function unchangedMarkerEntry(current: fs.BigIntStats | undefined, entry: fs.BigIntStats): boolean {
+  return !!current?.isFile() && isSameWriterEntry(current, entry) && current.size === entry.size &&
+    current.mtimeNs === entry.mtimeNs && current.ctimeNs === entry.ctimeNs && current.nlink === 1n;
+}
+
+function readRebuildMarker(file: string): DeadRebuildMarker | undefined {
+  const entry = statWriterEntry(file);
+  if (!entry?.isFile() || !entry.ino || !entry.birthtimeNs || entry.nlink !== 1n ||
+      entry.size > MAX_FRESHNESS_LOCK_BYTES) return undefined;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(file, flags);
+  try {
+    if (!unchangedMarkerEntry(fs.fstatSync(fd, { bigint: true }), entry)) return undefined;
+    const size = Number(entry.size);
+    const bytes = Buffer.alloc(size + 1);
+    if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== size ||
+        !unchangedMarkerEntry(statWriterEntry(file), entry)) return undefined;
+    return { file, entry, raw: bytes.subarray(0, size) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sameRebuildMarker(current: DeadRebuildMarker | undefined, previous: DeadRebuildMarker): boolean {
+  return current?.file === previous.file && unchangedMarkerEntry(current.entry, previous.entry) &&
+    current.raw.equals(previous.raw);
+}
+
+/**
+ * A killed index leaves rebuild.pid. Once a serving engine has seen ESRCH on
+ * that exact PID-only marker, reuse of the PID cannot start another rebuild.
+ * Never use this observation to claim a lock, delete a marker or open a project.
+ */
+export function checkRebuildWhileServing(root: string, previous?: DeadRebuildMarker): {
+  active: boolean; dead?: DeadRebuildMarker;
+} {
+  try {
+    const marker = readRebuildMarker(getWriterPidPath(root, 'rebuild.pid'));
+    if (marker) {
+      if (previous && sameRebuildMarker(marker, previous)) return { active: false, dead: previous };
+      const lock = decodeWriterLockInfo(marker.raw.toString('utf8'));
+      if (lock?.mode === 'rebuild' && lock.processBirth === undefined && lock.pid !== process.pid &&
+          Number.isSafeInteger(lock.startedAt) && lock.startedAt > 0) {
+        // With no birth identity, only ESRCH establishes staleness.
+        if (writerOwner(lock) !== 'stale') return { active: true };
+        if (sameRebuildMarker(readRebuildMarker(marker.file), marker)) return { active: false, dead: marker };
+      }
+    }
+  } catch { /* No stable observation. Check the current holder normally. */ }
+  return { active: isRebuildInProgress(root) };
 }
 
 /** Whether another live process holds the project's rebuild lock (`codegraph index`, or a first `codegraph init`). */
